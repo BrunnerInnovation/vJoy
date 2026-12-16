@@ -1329,6 +1329,11 @@ typedef struct _DEVICE_EXTENSION { // Needs to be changed
     // After the data was read this variable is reset
     BOOLEAN PositionReady[VJOY_MAX_N_DEVICES];
 
+    // Rotating start index of the scan that looks for devices with ready
+    // position data (vJoyCompleteReadyReports). It only spreads the read
+    // requests fairly between devices; any value is valid.
+    volatile LONG ReadScanNext;
+
     // Array that tells the driver which of the 16 vJoy devices is actually implemented
     BOOLEAN DeviceImplemented[VJOY_MAX_N_DEVICES];
 
@@ -1343,10 +1348,21 @@ typedef struct _DEVICE_EXTENSION { // Needs to be changed
     // a copy of the report descriptor from the registry
     HID_REPORT_DESCRIPTOR* ReportDescriptor;
 
-    // Use this lock handle to synch access to positions[i]
-    // It will be created when the raw device is created
-    // Its parent object will be the raw device
-    WDFWAITLOCK positionLock;
+    // Spin lock that guards the per-device state that is touched on the hot
+    // path and from DISPATCH_LEVEL (the read-report timer DPC):
+    //   positions[] (pointers and contents), PositionReady[], DeviceImplemented[],
+    //   nDevices, DeviceFileObject[], FfbPIDData[] and the raw PDO's
+    //   UsedInterfacesMask.
+    // It is a spin lock (not a wait lock) so that it can always be acquired at
+    // IRQL <= DISPATCH_LEVEL. Never call pageable code, the registry, or complete
+    // a request while holding it.
+    // Created in vJoyEvtDeviceAdd; its parent object is the FDO device.
+    WDFSPINLOCK positionLock;
+
+    // Wait lock that serializes (re)configuration of the device set:
+    // UpdateCollections(), the HID/report descriptor getters and the
+    // global G_DefaultHidDescriptor length field. PASSIVE_LEVEL only.
+    WDFWAITLOCK configLock;
 
     // Handle to the timer that completes IOCTL_HID_READ_REPORT pending requests
     // Calback function will be called by this timer every VJOY_READ_REPORT_PERIOD (=500) mS
@@ -1387,11 +1403,15 @@ typedef struct _DEVICE_EXTENSION { // Needs to be changed
     FFB_DEVICE_PID FfbPIDData[VJOY_MAX_N_DEVICES];
 
     /*
-    FfbXferLock:
-    Wait lock to ensure that request transfer function will not be re-entrant
-    Aquire when starting and release when transfer completes
+    FfbXferBusy: per device (Index = ID-1) lock-free gate that ensures that the
+    WriteQ->ReadQ transfer function is never re-entered for the same device.
+    0 = idle. A caller that increments it to 1 owns the transfer and drains the
+    queues; any other caller just leaves its increment behind, which makes the
+    owner run one more pass. No lock is held while requests are completed, so
+    the transfer is safe at IRQL <= DISPATCH_LEVEL and cannot dead-lock when a
+    completion routine sends a new request down on the same thread.
     */
-    WDFWAITLOCK FfbXferLock;
+    volatile LONG FfbXferBusy[VJOY_MAX_N_DEVICES];
     ///////////////  Force Feedback Section (FFB) (End)   ///////////////////////////////////////////
 
 } DEVICE_EXTENSION, * PDEVICE_EXTENSION;
@@ -1631,19 +1651,44 @@ vJoyDeleteControlDevice(
     WDFDEVICE Device
 );
 
-VOID
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS
 LoadPositions(
     PJOYSTICK_POSITION  pReport,
     PDEVICE_EXTENSION   pDevContext,
     size_t              buffsize
 );
 
-VOID
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS
 GetPositions(
     PJOYSTICK_POSITION  pPosition,
     PDEVICE_EXTENSION   pDevContext,
     UCHAR               id,
     size_t              buffsize
+);
+
+// Completes one pending IOCTL_HID_READ_REPORT for every device whose position
+// data is marked as ready, for as long as read requests are available.
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+vJoyCompleteReadyReports(
+    WDFDEVICE   Device
+);
+
+// Pool tag of the DEVICE_POSITION structure of device index (0-based)
+ULONG
+vJoyPositionTag(
+    int index
+);
+
+// Runs the FFB WriteQ->ReadQ transfer for device id (1-based) through the
+// lock-free FfbXferBusy gate.
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+FfbKickTransfer(
+    PDEVICE_EXTENSION devContext,
+    int               id
 );
 
 #ifdef PPJOY_MODE

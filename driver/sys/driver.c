@@ -324,11 +324,25 @@ Return Value:
     devContext = GetDeviceContext(hDevice);
     InitializeDeviceContext(devContext);
 
-    ///////////////  Create Wait-Lock Object ///////////////////////////////////////
-    // Create a wait-lock object that will be used to synch access to positions[i]
+    ///////////////  Create Lock Objects ///////////////////////////////////////////
+    // Create a spin lock that will be used to synch access to positions[i] and to
+    // the rest of the per-device state (see DEVICE_EXTENSION::positionLock).
+    // A spin lock, because that state is also used at DISPATCH_LEVEL by the
+    // read-report timer.
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = hDevice;
-    status = WdfWaitLockCreate(&attributes, &(devContext->positionLock));
+    status = WdfSpinLockCreate(&attributes, &(devContext->positionLock));
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "vJoyEvtDeviceAdd: WdfSpinLockCreate failed 0x%x\n", status);
+        LogEventWithStatus(ERRLOG_RAW_DEV_FAILED, L"WdfSpinLockCreate", WdfDriverWdmGetDriverObject(WdfGetDriver()), status);
+        return status;
+    }
+
+    // Create a wait lock that serializes the (re)configuration of the device
+    // set when hidclass asks for the descriptors (PASSIVE_LEVEL only).
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = hDevice;
+    status = WdfWaitLockCreate(&attributes, &(devContext->configLock));
     if (!NT_SUCCESS(status)) {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "vJoyEvtDeviceAdd: WdfWaitLockCreate failed 0x%x\n", status);
         LogEventWithStatus(ERRLOG_RAW_DEV_FAILED, L"WdfWaitLockCreate", WdfDriverWdmGetDriverObject(WdfGetDriver()), status);
@@ -455,13 +469,9 @@ Return Value:
         }
     } 	// For each device, create a Read Queue, initialize its context space and assign notification
 
-    // Create a wait lock that ensure a single contemporary inter-queue transfer
-    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &(devContext->FfbXferLock));
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "vJoyEvtDeviceAdd: WdfWaitLockCreate failed 0x%x\n", status);
-        LogEventWithStatus(ERRLOG_DEVICE_FAILED, L"WdfWaitLockCreate (FfbXferLock)", WdfDeviceWdmGetDeviceObject(hDevice), status);
-        return status;
-    }
+    // A single contemporary inter-queue transfer per device is ensured by the
+    // lock-free gate DEVICE_EXTENSION::FfbXferBusy (see FfbKickTransfer): there
+    // is no lock object to create here.
 
     /////////////////////////////////////////////////////////////////////////////////////////
 
@@ -561,15 +571,70 @@ Return Value:
 
 --*/
 {
-    static UCHAR i = 1;
-
     //
-    // Complete the request
-    if (i<=VJOY_MAX_N_DEVICES) {
-        vJoyCompleteReadReport(WdfTimerGetParentObject(Timer), i++);
+    // Safety net only: position data is normally handed to hidclass as soon
+    // as the feeder loads it (LOAD_POSITIONS) or as soon as hidclass sends
+    // its next read (IOCTL_HID_READ_REPORT).
+    //
+    // Every device is examined on every tick. It used to be one device per
+    // tick, which could delay a report by 16 timer periods.
+    //
+    // IRQL: DISPATCH_LEVEL (timer DPC)
+    //
+    vJoyCompleteReadyReports((WDFDEVICE)WdfTimerGetParentObject(Timer));
+}
+
+VOID
+vJoyCompleteReadyReports(
+    WDFDEVICE Device
+)
+/*++
+
+Routine Description
+
+    Completes one pending IOCTL_HID_READ_REPORT for every device whose position
+    data is marked as ready, for as long as hidclass has read requests pending.
+
+    The scan starts at a different device every time so that a device that is
+    updated very often cannot keep the others from being reported.
+
+    IRQL: <= DISPATCH_LEVEL
+
+Arguments:
+
+    Device - Handle to a framework device (the FDO).
+
+Return Value:
+
+    None.
+
+--*/
+{
+    PDEVICE_EXTENSION   pDevContext = NULL;
+    ULONG               start;
+    ULONG               k;
+    UCHAR               id;
+
+    if (!Device)
         return;
-    } else
-        i = 1;
+
+    pDevContext = GetDeviceContext(Device);
+    if (!pDevContext)
+        return;
+
+    start = (ULONG)InterlockedIncrement(&pDevContext->ReadScanNext);
+
+    for (k = 0; k < VJOY_MAX_N_DEVICES; k++) {
+        id = (UCHAR)(((start + k) % VJOY_MAX_N_DEVICES) + 1);
+
+        // Cheap test without the lock; vJoyCompleteReadReport tests again under it
+        if (!pDevContext->PositionReady[id - 1])
+            continue;
+
+        // No read request pending: nothing more can be delivered now
+        if (vJoyCompleteReadReport(Device, id) == STATUS_NO_MORE_ENTRIES)
+            break;
+    }
 }
 
 #if 0
@@ -690,84 +755,104 @@ Routine Description
     If there is a pending requests it passes the joystick position to the calling
     driver encapsulated in a HID_INPUT_REPORT structure.
 
+    HOT PATH: called for every feeder update. No allocation; the report is
+    written straight into the buffer of hidclass under one spin lock, and the
+    request is completed after the lock is released.
+
+    It may run at the same time on several processors (feeder thread, timer
+    DPC, arrival of a read request). Taking a request from the queue is atomic,
+    and the "ready" flag of the device is tested and cleared under the lock, so
+    a report is delivered once. A read request that turns out not to be needed
+    is put back at the head of its queue; it is never completed with an error
+    just because another processor delivered the data first.
+
+    IRQL: <= DISPATCH_LEVEL
+
 Arguments:
 
     Device - Handle to a framework device.
+    id - Device id (1-based).
 
 Return Value:
 
-    None.
+    STATUS_SUCCESS                  a read request was completed with the data
+    STATUS_INVALID_PARAMETER        bad device handle or id
+    STATUS_INVALID_DEVICE_REQUEST   no new data for this device
+    STATUS_NO_SUCH_DEVICE           device is not implemented
+    STATUS_NO_MORE_ENTRIES          hidclass has no read request pending
+    other                           failure of the framework
 
 --*/
 {
     NTSTATUS             status = STATUS_SUCCESS;
+    NTSTATUS             requeueStatus;
     WDFREQUEST           request;
     PDEVICE_EXTENSION    pDevContext = NULL;
     size_t               bytesReturned = 0;
-    //UCHAR                toggledSwitch = 0;
-    ULONG                bytesToCopy = 0;
     PHID_INPUT_REPORT    HidReport = NULL;
 
-    //WDFMEMORY           memory;
-    //size_t				NumBytesTransferred;
-    //PUCHAR				switchState = NULL;
-    //UCHAR				eb;
-
-    pDevContext = GetDeviceContext(Device);
-    // Check if the requested report is valid. If not just return
-    if (!pDevContext->positions[id-1])
+    if (!Device || id < 1 || id > VJOY_MAX_N_DEVICES)
         return STATUS_INVALID_PARAMETER;
 
-    // Test if device exists if not, return STATUS_NO_SUCH_DEVICE
-    if (!pDevContext->DeviceImplemented[id - 1])
-        return STATUS_NO_SUCH_DEVICE;
+    pDevContext = GetDeviceContext(Device);
+    if (!pDevContext || !pDevContext->positionLock || !pDevContext->ReadReportMsgQueue)
+        return STATUS_INVALID_PARAMETER;
 
     // Test if device "Dirty bit" is set - if not, return STATUS_INVALID_DEVICE_REQUEST
     // Dirty Bit is set when new data is loaded to the position structure of a vJoy device
     // and reset after data was read.
+    // This is only a cheap early exit; the authoritative test is made under
+    // the lock in vJoyGetPositionData().
     if (!pDevContext->PositionReady[id - 1])
         return STATUS_INVALID_DEVICE_REQUEST;
-
 
     //
     // Check if there are any pending requests in the Read Report Interrupt Message Queue.
     // If a request is found then complete the pending request.
     //
     status = WdfIoQueueRetrieveNextRequest(pDevContext->ReadReportMsgQueue, &request);
-
-    if (NT_SUCCESS(status)) {
-        //
-        // IOCTL_HID_READ_REPORT is METHOD_NEITHER so WdfRequestRetrieveOutputBuffer
-        // will correctly retrieve buffer from Irp->UserBuffer. Remember that
-        // HIDCLASS provides the buffer in the Irp->UserBuffer field
-        // irrespective of the ioctl buffer type. However, framework is very
-        // strict about type checking. You cannot get Irp->UserBuffer by using
-        // WdfRequestRetrieveOutputMemory if the ioctl is not a METHOD_NEITHER
-        // internal ioctl.
-        //
-        bytesToCopy = sizeof(HID_INPUT_REPORT);
-        status = WdfRequestRetrieveOutputBuffer(request, bytesToCopy, &HidReport, &bytesReturned);
-        if (!NT_SUCCESS(status)) {
-            TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL,
-                        "WdfRequestRetrieveOutputBuffer failed with status: 0x%x\n", status);
-        } else {
-            // Copy the data stored in the Device Context into the the output buffer
-            if (vJoyGetPositionData(HidReport, pDevContext, id, bytesReturned) != STATUS_SUCCESS)
-                status = STATUS_UNSUCCESSFUL;
-        }
-
-        WdfRequestCompleteWithInformation(request, status, bytesReturned);
-
-    } else {
-        if (status == STATUS_INVALID_DEVICE_STATE)
-            TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "WdfIoQueueRetrieveNextRequest status STATUS_INVALID_DEVICE_STATE\n");
+    if (!NT_SUCCESS(status)) {
         if (status != STATUS_NO_MORE_ENTRIES)
             TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "WdfIoQueueRetrieveNextRequest status %08x\n", status);
+        return status;
     }
+
+    //
+    // IOCTL_HID_READ_REPORT is METHOD_NEITHER so WdfRequestRetrieveOutputBuffer
+    // will correctly retrieve buffer from Irp->UserBuffer. Remember that
+    // HIDCLASS provides the buffer in the Irp->UserBuffer field
+    // irrespective of the ioctl buffer type. However, framework is very
+    // strict about type checking. You cannot get Irp->UserBuffer by using
+    // WdfRequestRetrieveOutputMemory if the ioctl is not a METHOD_NEITHER
+    // internal ioctl.
+    //
+    status = WdfRequestRetrieveOutputBuffer(request, sizeof(HID_INPUT_REPORT), (PVOID*)&HidReport, &bytesReturned);
+    if (NT_SUCCESS(status) && (!HidReport || bytesReturned < sizeof(HID_INPUT_REPORT)))
+        status = STATUS_BUFFER_TOO_SMALL;
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL,
+                    "WdfRequestRetrieveOutputBuffer failed with status: 0x%x\n", status);
+        WdfRequestComplete(request, status);
+        return status;
+    }
+
+    // Copy the data stored in the Device Context into the the output buffer
+    status = vJoyGetPositionData(HidReport, pDevContext, id, bytesReturned);
+    if (!NT_SUCCESS(status)) {
+        // Nothing to report after all (another processor delivered the data
+        // first, or the device was removed): the read request goes back to
+        // wait for the next update.
+        requeueStatus = WdfRequestRequeue(request);
+        if (!NT_SUCCESS(requeueStatus))
+            WdfRequestComplete(request, requeueStatus);
+        return status;
+    }
+
+    WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, bytesReturned);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_IOCTL, "vJoyCompleteReadReport: exiting with stt=0x%x\n", status);
 
-    return status;
+    return STATUS_SUCCESS;
 }
 
 /*++
@@ -775,18 +860,26 @@ Return Value:
 Routine Description
 
     This method reads the joystick positions from the Device Context and
-    writes it into the HID report
+    writes it into the HID report. The "ready" flag of the device is tested
+    and cleared in the same critical section as the copy.
+
+    IRQL: <= DISPATCH_LEVEL
 
 Arguments:
 
     HidReport - HID report to be sent as IOCTL_HID_READ_REPORT read buffer
+                (non-paged buffer of hidclass)
     pDevContext - Pointer to Device Context
+    id - Device id (1-based)
+    size - Size of the buffer at HidReport, in bytes
 
 Return Value:
 
     STATUS_SUCCESS if succeeded.
-    STATUS_TIMEOUT if failed because could not acquire lock
-    STATUS_ACCESS_VIOLATION if bad pointer
+    STATUS_INVALID_PARAMETER if bad pointer or id
+    STATUS_BUFFER_TOO_SMALL if the buffer does not hold a HID_INPUT_REPORT
+    STATUS_NO_SUCH_DEVICE if the device is not implemented
+    STATUS_INVALID_DEVICE_REQUEST if the device has no new data
 
 --*/
 NTSTATUS
@@ -798,64 +891,72 @@ vJoyGetPositionData(
 )
 {
     int i;
-    LONGLONG timeout = 0;
-    UNREFERENCED_PARAMETER(size);
+    PDEVICE_POSITION pos;
 
-    // If id is out of range then assume id is 1
-    if (id > VJOY_MAX_N_DEVICES || id <1)
-        id = 1;
+    if (!HidReport || !pDevContext || id > VJOY_MAX_N_DEVICES || id < 1)
+        return STATUS_INVALID_PARAMETER;
+
+    if (size < sizeof(HID_INPUT_REPORT))
+        return STATUS_BUFFER_TOO_SMALL;
 
     // id is one-based
     i = id-1;
 
-    if (!pDevContext->positions[i])
-        return STATUS_ACCESS_VIOLATION;
+    WdfSpinLockAcquire(pDevContext->positionLock);
 
+    pos = pDevContext->positions[i];
+    if (!pos || !pDevContext->DeviceImplemented[i]) {
+        WdfSpinLockRelease(pDevContext->positionLock);
+        return STATUS_NO_SUCH_DEVICE;
+    }
 
-    if (STATUS_SUCCESS == WdfWaitLockAcquire(pDevContext->positionLock, &timeout)) {
-        HidReport->InputReport.CollectionId = id;
-        HidReport->InputReport.bAxisX = pDevContext->positions[i]->ValX;
-        HidReport->InputReport.bAxisY = pDevContext->positions[i]->ValY;
-        HidReport->InputReport.bAxisZ = pDevContext->positions[i]->ValZ;
-        HidReport->InputReport.bAxisRX = pDevContext->positions[i]->ValRX;
-        HidReport->InputReport.bAxisRY = pDevContext->positions[i]->ValRY;
-        HidReport->InputReport.bAxisRZ = pDevContext->positions[i]->ValRZ;
-        HidReport->InputReport.bSlider = pDevContext->positions[i]->ValSlider;
-        HidReport->InputReport.bDial = pDevContext->positions[i]->ValDial;
+    if (!pDevContext->PositionReady[i]) {
+        WdfSpinLockRelease(pDevContext->positionLock);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
 
-        HidReport->InputReport.bWheel = pDevContext->positions[i]->ValWheel;
-        HidReport->InputReport.bAccelerator = pDevContext->positions[i]->ValAccelerator;
-        HidReport->InputReport.bBrake = pDevContext->positions[i]->ValBrake;
-        HidReport->InputReport.bClutch = pDevContext->positions[i]->ValClutch;
-        HidReport->InputReport.bSteering = pDevContext->positions[i]->ValSteering;
-        HidReport->InputReport.bAileron = pDevContext->positions[i]->ValAileron;
-        HidReport->InputReport.bRudder = pDevContext->positions[i]->ValRudder;
-        HidReport->InputReport.bThrottle = pDevContext->positions[i]->ValThrottle;
+    HidReport->InputReport.CollectionId = id;
+    HidReport->InputReport.bAxisX = pos->ValX;
+    HidReport->InputReport.bAxisY = pos->ValY;
+    HidReport->InputReport.bAxisZ = pos->ValZ;
+    HidReport->InputReport.bAxisRX = pos->ValRX;
+    HidReport->InputReport.bAxisRY = pos->ValRY;
+    HidReport->InputReport.bAxisRZ = pos->ValRZ;
+    HidReport->InputReport.bSlider = pos->ValSlider;
+    HidReport->InputReport.bDial = pos->ValDial;
 
-        HidReport->InputReport.bHats = pDevContext->positions[i]->ValHats;
-        HidReport->InputReport.bHatsEx1 = pDevContext->positions[i]->ValHatsEx1;
-        HidReport->InputReport.bHatsEx2 = pDevContext->positions[i]->ValHatsEx2;
-        HidReport->InputReport.bHatsEx3 = pDevContext->positions[i]->ValHatsEx3;
-        HidReport->InputReport.bButtons = (ULONG)pDevContext->positions[i]->ValButtons;
+    HidReport->InputReport.bWheel = pos->ValWheel;
+    HidReport->InputReport.bAccelerator = pos->ValAccelerator;
+    HidReport->InputReport.bBrake = pos->ValBrake;
+    HidReport->InputReport.bClutch = pos->ValClutch;
+    HidReport->InputReport.bSteering = pos->ValSteering;
+    HidReport->InputReport.bAileron = pos->ValAileron;
+    HidReport->InputReport.bRudder = pos->ValRudder;
+    HidReport->InputReport.bThrottle = pos->ValThrottle;
 
-        // Support 128 buttons
-        // DEBUGGING if (size >= sizeof(HID_INPUT_REPORT_V2))
-        {
-            HidReport->InputReport.bButtonsEx1 = (ULONG)pDevContext->positions[i]->ValButtonsEx1;
-            HidReport->InputReport.bButtonsEx2 = (ULONG)pDevContext->positions[i]->ValButtonsEx2;
-            HidReport->InputReport.bButtonsEx3 = (ULONG)pDevContext->positions[i]->ValButtonsEx3;
-        };
+    HidReport->InputReport.bHats = pos->ValHats;
+    HidReport->InputReport.bHatsEx1 = pos->ValHatsEx1;
+    HidReport->InputReport.bHatsEx2 = pos->ValHatsEx2;
+    HidReport->InputReport.bHatsEx3 = pos->ValHatsEx3;
+    HidReport->InputReport.bButtons = (ULONG)pos->ValButtons;
 
-        // Clear 'dearty bit'
-        // This means that the data above has already been read and should not be read again
-        pDevContext->PositionReady[i] = FALSE;
+    // Support 128 buttons
+    HidReport->InputReport.bButtonsEx1 = (ULONG)pos->ValButtonsEx1;
+    HidReport->InputReport.bButtonsEx2 = (ULONG)pos->ValButtonsEx2;
+    HidReport->InputReport.bButtonsEx3 = (ULONG)pos->ValButtonsEx3;
 
-        WdfWaitLockRelease(pDevContext->positionLock);
+    // Clear 'dearty bit'
+    // This means that the data above has already been read and should not be read again
+    pDevContext->PositionReady[i] = FALSE;
 
-        return STATUS_SUCCESS;
-    };
+    WdfSpinLockRelease(pDevContext->positionLock);
 
-    return STATUS_TIMEOUT;
+    // The whole buffer is reported as written: do not leave stale bytes in
+    // the part of it that lies beyond the report.
+    if (size > sizeof(HID_INPUT_REPORT))
+        RtlZeroMemory((PUCHAR)HidReport + sizeof(HID_INPUT_REPORT), size - sizeof(HID_INPUT_REPORT));
+
+    return STATUS_SUCCESS;
 }
 
 
@@ -1093,6 +1194,11 @@ VOID LogEvent(NTSTATUS code, PWSTR msg, PVOID pObj)
     PIO_ERROR_LOG_PACKET p;
     USHORT DumpDataSize = 0;
     ULONG packetlen = sizeof(IO_ERROR_LOG_PACKET) + DumpDataSize;
+
+    // An error log entry needs a device object or a driver object
+    if (!pObj)
+        return;
+
     if (msg)
         packetlen += (ULONG)((wcslen(msg) + 1) * sizeof(WCHAR));
 
@@ -1131,6 +1237,11 @@ VOID LogEventWithStatus(NTSTATUS code, PWSTR msg, PVOID pObj, NTSTATUS stat)
     USHORT DumpDataSize = 0;
     ULONG packetlen;
 
+    // An error log entry needs a device object or a driver object
+    if (!pObj)
+        return;
+
+    strStat[0] = L'\0';
     RtlStringCchPrintfW((NTSTRSAFE_PWSTR)strStat, 12, L"0x%08x", stat);
 
     packetlen = (ULONG)(sizeof(IO_ERROR_LOG_PACKET) + DumpDataSize + (wcslen(strStat) + 1) * sizeof(WCHAR));
