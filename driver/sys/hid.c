@@ -160,8 +160,17 @@ Return Value:
                             "WdfRequestForwardToIoQueue failed with status: 0x%x\n", status);
 
                 WdfRequestComplete(Request, status);
+                return;
             }
 
+            //
+            // The request now belongs to the manual queue: it must not be
+            // touched here any more.
+            // If a feeder loaded position data while hidclass had no read
+            // pending, that data is still marked as ready. Deliver it now
+            // rather than leaving it for the periodic timer.
+            //
+            vJoyCompleteReadyReports(device);
             return;
 
             //
@@ -218,8 +227,10 @@ Return Value:
             id = FfbGetDevIDfromFfbRequest(Request);
             TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTL, "vJoyEvtInternalDeviceControl[IOCTL_HID_WRITE_REPORT]: id=%d\n", id);
 
+            // The id comes from the upper nibble of the report id (0-15).
+            // 0 is not a device: it must never be used as an array index.
             // If FFB is not active then just reject this request
-            if (!devContext->FfbEnable[id-1]) {
+            if (id < 1 || id > VJOY_MAX_N_DEVICES || !devContext->FfbEnable[id-1]) {
                 TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTL, "vJoyEvtInternalDeviceControl[IOCTL_HID_WRITE_REPORT]: ffb disabled for id=%d !\n", id);
                 WdfRequestComplete(Request, STATUS_SUCCESS);
                 return;
@@ -306,6 +317,8 @@ Return Value:
 /*
  This function acts as a filter for FFB packets that needs processing, like:
  -
+
+ IRQL: <= DISPATCH_LEVEL
  */
 NTSTATUS
 vJoyGetFeature(
@@ -315,12 +328,15 @@ vJoyGetFeature(
     NTSTATUS				status = STATUS_SUCCESS;
     WDF_REQUEST_PARAMETERS	params;
     PHID_XFER_PACKET		transferPacket = NULL;
-    //UCHAR					ucBuffer[20] = {0};
     PUCHAR					ucTmp;
     WDFQUEUE				ParentQueue = NULL;
     WDFDEVICE				device;
     PDEVICE_EXTENSION		devContext = NULL;
     int						id = 0;
+    BYTE					reportID;
+    BOOLEAN					ffbEnabled;
+    FFB_PID_BLOCK_LOAD_REPORT	blockLoad;
+    FFB_PID_POOL_REPORT		pool;
 
 
     // Get request parameters
@@ -331,13 +347,13 @@ vJoyGetFeature(
 
     if (params.Parameters.DeviceIoControl.OutputBufferLength < sizeof(HID_XFER_PACKET)) {
         status = STATUS_BUFFER_TOO_SMALL;
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "vJoyGetFeature: error Outputbuffer too small (%d should be >= %d)\n", params.Parameters.DeviceIoControl.OutputBufferLength, sizeof(HID_XFER_PACKET));
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "vJoyGetFeature: error Outputbuffer too small\n");
         return status;
     };
 
     // Get transfer packet
     transferPacket = (PHID_XFER_PACKET)WdfRequestWdmGetIrp(Request)->UserBuffer;
-    if (transferPacket == NULL) {
+    if (transferPacket == NULL || transferPacket->reportBuffer == NULL) {
         status = STATUS_INVALID_DEVICE_REQUEST;
         TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "vJoyGetFeature: error transfer packet is null\n");
         return status;
@@ -348,17 +364,26 @@ vJoyGetFeature(
     device = WdfIoQueueGetDevice(ParentQueue);
     devContext = GetDeviceContext(device);
 
-    // Check device exists
+    // Check device exists (the id is the upper nibble of the report id: 0 is not a device)
     id = FfbGetDevIDfromFfbRequest(Request);
-    if (!id) {
+    if (id < 1 || id > VJOY_MAX_N_DEVICES) {
         status = STATUS_NO_SUCH_DEVICE;
         TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "vJoyGetFeature: error invalid device id (%d)\n", id);
         return status;
     }
 
     // Retrieve reportID
-    BYTE reportID = transferPacket->reportId&0x0F;
+    reportID = transferPacket->reportId&0x0F;
+    ucTmp = (PUCHAR)transferPacket->reportBuffer;
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "vJoyGetFeature: id=%d, xfer=%x reportId=%x\n", id, transferPacket->reportId, reportID);
+
+    // Take one consistent snapshot of the PID data: the feeder (SET_FFB_PID_DATA)
+    // and the FFB transfer may be updating it on other processors.
+    WdfSpinLockAcquire(devContext->positionLock);
+    blockLoad = devContext->FfbPIDData[id-1].PIDBlockLoad;
+    pool = devContext->FfbPIDData[id-1].PIDPool;
+    WdfSpinLockRelease(devContext->positionLock);
+    ffbEnabled = devContext->FfbEnable[id-1];
 
     ////////////////////////////////////////
     // Block Load Report ID 2
@@ -368,21 +393,24 @@ vJoyGetFeature(
     // Byte[4]: Block Load Error (1-3)
     ////////////////////////////////////////
     if (reportID == (HID_ID_BLKLDREP)) {
-        ucTmp = (PUCHAR)transferPacket->reportBuffer;
+        if (transferPacket->reportBufferLen < 5) {
+            TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "vJoyGetFeature: Block Load report buffer too small\n");
+            return STATUS_BUFFER_TOO_SMALL;
+        }
         ucTmp[0] = transferPacket->reportId;
         // Lastly created Effect Block Index start at 1. 0 means not yet created
-        ucTmp[1] = (UCHAR)((devContext->FfbPIDData[id-1].PIDBlockLoad.EffectBlockIndex)&0xFF);
-        if (devContext->FfbEnable[id-1]) {
-            ucTmp[2] = (UCHAR)((devContext->FfbPIDData[id-1].PIDBlockLoad.LoadStatus)&0xFF);
-            ucTmp[3] = (UCHAR)((devContext->FfbPIDData[id-1].PIDBlockLoad.RAMPoolAvailable)&0xFF);
-            ucTmp[4] = (UCHAR)((devContext->FfbPIDData[id-1].PIDBlockLoad.RAMPoolAvailable>>8)&0xFF);; // Load Error =0
+        ucTmp[1] = (UCHAR)((blockLoad.EffectBlockIndex)&0xFF);
+        if (ffbEnabled) {
+            ucTmp[2] = (UCHAR)((blockLoad.LoadStatus)&0xFF);
+            ucTmp[3] = (UCHAR)((blockLoad.RAMPoolAvailable)&0xFF);
+            ucTmp[4] = (UCHAR)((blockLoad.RAMPoolAvailable>>8)&0xFF); // Load Error =0
         } else {
             ucTmp[2] = 0; // Load Success = 0
             ucTmp[3] = 0; // Load Full = 0
             ucTmp[4] = 1; // Load Error =1
         };
         TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "vJoyGetFeature: Block Load ucTmp[1]=%x ucTmp[2]=%x ucTmp[3]=%x ucTmp[4]=%x\n",
-                    transferPacket->reportBuffer[1], transferPacket->reportBuffer[2], transferPacket->reportBuffer[3], transferPacket->reportBuffer[4]);
+                    ucTmp[1], ucTmp[2], ucTmp[3], ucTmp[4]);
     }
 
     ////////////////////////////////////////
@@ -393,15 +421,16 @@ vJoyGetFeature(
     // Byte[4]: Device Managed Pool (0-1) + Shared Parameter Blocks (0-1)
     ////////////////////////////////////////
     if (reportID == (HID_ID_POOLREP)) {
-        ucTmp = (PUCHAR)transferPacket->reportBuffer;
+        if (transferPacket->reportBufferLen < 5) {
+            TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "vJoyGetFeature: Pool report buffer too small\n");
+            return STATUS_BUFFER_TOO_SMALL;
+        }
         ucTmp[0] = transferPacket->reportId;
-        if (devContext->FfbEnable[id-1]) {
-            ucTmp[1] = (UCHAR)((devContext->FfbPIDData[id-1].PIDPool.RAMPoolSize)&0xFF);
-            ucTmp[2] = (UCHAR)((devContext->FfbPIDData[id-1].PIDPool.RAMPoolSize>>8)&0xFF);
-            ucTmp[3] = (UCHAR)((devContext->FfbPIDData[id-1].PIDPool.MaxSimultaneousEffects)&0xFF);
-            ucTmp[4] = (UCHAR)((devContext->FfbPIDData[id-1].PIDPool.MemoryManagement)&0xFF);
-            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "vJoyGetFeature: PoolRep ucTmp[1]=%x ucTmp[2]=%x ucTmp[3]=%x ucTmp[4]=%x\n",
-                        transferPacket->reportBuffer[1], transferPacket->reportBuffer[2], transferPacket->reportBuffer[3], transferPacket->reportBuffer[4]);
+        if (ffbEnabled) {
+            ucTmp[1] = (UCHAR)((pool.RAMPoolSize)&0xFF);
+            ucTmp[2] = (UCHAR)((pool.RAMPoolSize>>8)&0xFF);
+            ucTmp[3] = (UCHAR)((pool.MaxSimultaneousEffects)&0xFF);
+            ucTmp[4] = (UCHAR)((pool.MemoryManagement)&0xFF);
         } else {
             // FFB Disabled
             ucTmp[1] = (UCHAR)(0);
@@ -414,7 +443,7 @@ vJoyGetFeature(
             return status;
         }
         TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "vJoyGetFeature: Pool ucTmp[1]=%x ucTmp[2]=%x ucTmp[3]=%x ucTmp[4]=%x\n",
-                    transferPacket->reportBuffer[1], transferPacket->reportBuffer[2], transferPacket->reportBuffer[3], transferPacket->reportBuffer[4]);
+                    ucTmp[1], ucTmp[2], ucTmp[3], ucTmp[4]);
     }
 
     ////////////////////////////////////////
@@ -425,17 +454,15 @@ vJoyGetFeature(
     //NOT WORKING FOR NOW, AS WE ARE UNABLE TO SEND A HID REPORT BACK TO
     //DIRECTINPUT
     if (reportID == (HID_ID_STATEREP)) {
-        ucTmp = (PUCHAR)transferPacket->reportBuffer;
-        ucTmp[0] = transferPacket->reportId;
-        if (devContext->FfbEnable[id-1]) {
-            ucTmp[1] = (UCHAR)(0);
-            ucTmp[2] = (UCHAR)(0);
-        } else {
-            ucTmp[1] = (UCHAR)(0);
-            ucTmp[2] = (UCHAR)(0);
+        if (transferPacket->reportBufferLen < 3) {
+            TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "vJoyGetFeature: State report buffer too small\n");
+            return STATUS_BUFFER_TOO_SMALL;
         }
+        ucTmp[0] = transferPacket->reportId;
+        ucTmp[1] = (UCHAR)(0);
+        ucTmp[2] = (UCHAR)(0);
         TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "vJoyGetFeature: State report ucTmp[1]=%x ucTmp[2]=%x\n",
-                    transferPacket->reportBuffer[1], transferPacket->reportBuffer[2]);
+                    ucTmp[1], ucTmp[2]);
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_IOCTL, "vJoyGetFeature: exiting with stt=%d\n", status);
@@ -574,6 +601,9 @@ Routine Description:
     Finds the HID descriptor and copies it into the buffer provided by the
     Request.
 
+    IRQL: PASSIVE_LEVEL (reads the registry; hidclass sends this request at
+    PASSIVE_LEVEL while it starts the device).
+
 Arguments:
 
     Device - Handle to WDF Device Object
@@ -589,12 +619,14 @@ Return Value:
     NTSTATUS            status = STATUS_SUCCESS;
     size_t              bytesToCopy = 0;
     WDFMEMORY           memory;
+    PDEVICE_EXTENSION   pDeviceContext = NULL;
+    HID_DESCRIPTOR      hidDescriptor;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_IOCTL, "vJoyGetHidDescriptor: entering\n");
 
     //
     // This IOCTL is METHOD_NEITHER so WdfRequestRetrieveOutputMemory
-    // will correctly retrieve buffer from Irp->UserBuffer. 
+    // will correctly retrieve buffer from Irp->UserBuffer.
     // Remember that HIDCLASS provides the buffer in the Irp->UserBuffer
     // field irrespective of the ioctl buffer type. However, framework is very
     // strict about type checking. You cannot get Irp->UserBuffer by using
@@ -608,17 +640,31 @@ Return Value:
         return status;
     }
 
-    UpdateCollections(Device);
-    bytesToCopy = G_DefaultHidDescriptor.bLength;
+    pDeviceContext = GetDeviceContext(Device);
+    if (!pDeviceContext || !pDeviceContext->configLock) {
+        status = STATUS_INVALID_DEVICE_STATE;
+        LogEvent(ERRLOG_HID_DESC_FAILED1, NULL, WdfDeviceWdmGetDeviceObject(Device));
+        return status;
+    }
 
-    if (bytesToCopy == 0) {
+    // Rebuild the device set and take a private copy of the HID descriptor.
+    // The default queue is parallel: the lock keeps two descriptor requests
+    // from rebuilding the device set (and the global descriptor) at once.
+    WdfWaitLockAcquire(pDeviceContext->configLock, NULL);
+    UpdateCollections(Device);
+    hidDescriptor = G_DefaultHidDescriptor;
+    WdfWaitLockRelease(pDeviceContext->configLock);
+
+    bytesToCopy = hidDescriptor.bLength;
+
+    if (bytesToCopy == 0 || bytesToCopy > sizeof(hidDescriptor)) {
         status = STATUS_INVALID_DEVICE_STATE;
         TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "G_DefaultHidDescriptor is zero, 0x%x\n", status);
         LogEvent(ERRLOG_HID_DESC_FAILED1, NULL, WdfDeviceWdmGetDeviceObject(Device));
         return status;
     }
 
-    status = WdfMemoryCopyFromBuffer(memory, 0, (PVOID)&G_DefaultHidDescriptor, bytesToCopy);
+    status = WdfMemoryCopyFromBuffer(memory, 0, (PVOID)&hidDescriptor, bytesToCopy);
     if (!NT_SUCCESS(status)) {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "WdfMemoryCopyFromBuffer failed 0x%x\n", status);
         LogEventWithStatus(ERRLOG_HID_DESC_FAILED, L"WdfMemoryCopyFromBuffer", WdfDeviceWdmGetDeviceObject(Device), status);
@@ -734,6 +780,9 @@ Routine Description:
     Finds the Report descriptor and copies it into the buffer provided by the
     Request.
 
+    IRQL: PASSIVE_LEVEL (reads the registry and pageable pool; hidclass sends
+    this request at PASSIVE_LEVEL while it starts the device).
+
 Arguments:
 
     Device - Handle to WDF Device Object
@@ -749,8 +798,6 @@ Return Value:
     NTSTATUS            status = STATUS_SUCCESS;
     size_t				bytesToCopy = 0;
     WDFMEMORY           memory;
-    size_t				NumBytesTransferred = 0;
-    PUCHAR				switchState = NULL;
     PDEVICE_EXTENSION   pDeviceContext = NULL;
 
 
@@ -758,7 +805,7 @@ Return Value:
 
     //
     // This IOCTL is METHOD_NEITHER so WdfRequestRetrieveOutputMemory
-    // will correctly retrieve buffer from Irp->UserBuffer. 
+    // will correctly retrieve buffer from Irp->UserBuffer.
     // Remember that HIDCLASS provides the buffer in the Irp->UserBuffer
     // field irrespective of the ioctl buffer type. However, framework is very
     // strict about type checking. You cannot get Irp->UserBuffer by using
@@ -772,6 +819,18 @@ Return Value:
         return status;
     }
 
+    pDeviceContext = GetDeviceContext(Device);
+    if (!pDeviceContext || !pDeviceContext->configLock) {
+        status = STATUS_INVALID_DEVICE_STATE;
+        LogEvent(ERRLOG_REPORT_DESC_FAILED1, NULL, WdfDeviceWdmGetDeviceObject(Device));
+        return status;
+    }
+
+    // The descriptor, its length and the device set are rebuilt and copied
+    // under the configuration lock so that a concurrent descriptor request
+    // cannot free the descriptor while it is being copied.
+    WdfWaitLockAcquire(pDeviceContext->configLock, NULL);
+
     // Get report descriptor
     UpdateCollections(Device);
 
@@ -780,24 +839,22 @@ Return Value:
         status = STATUS_INVALID_DEVICE_STATE;
         TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "G_DefaultHidDescriptor's reportLenght is zero, 0x%x\n", status);
         LogEvent(ERRLOG_REPORT_DESC_FAILED1, NULL, WdfDeviceWdmGetDeviceObject(Device));
-        return status;
-    };
-
-    pDeviceContext = GetDeviceContext(Device);
-    if (!pDeviceContext || !pDeviceContext->ReportDescriptor) {
+    } else if (!pDeviceContext->ReportDescriptor) {
         status = STATUS_INVALID_DEVICE_STATE;
         TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "ReportDescriptor == NULL 0x%x\n", status);
         LogEvent(ERRLOG_REPORT_DESC_FAILED1, NULL, WdfDeviceWdmGetDeviceObject(Device));
-        return status;
-    };
-
-    status = WdfMemoryCopyFromBuffer(memory, 0, pDeviceContext->ReportDescriptor, bytesToCopy);
-    switchState = WdfMemoryGetBuffer(memory, &NumBytesTransferred);
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "WdfMemoryCopyFromBuffer failed 0x%x\n", status);
-        LogEventWithStatus(ERRLOG_REPORT_DESC_FAILED, L"WdfMemoryCopyFromBuffer", WdfDeviceWdmGetDeviceObject(Device), status);
-        return status;
+    } else {
+        status = WdfMemoryCopyFromBuffer(memory, 0, pDeviceContext->ReportDescriptor, bytesToCopy);
+        if (!NT_SUCCESS(status)) {
+            TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTL, "WdfMemoryCopyFromBuffer failed 0x%x\n", status);
+            LogEventWithStatus(ERRLOG_REPORT_DESC_FAILED, L"WdfMemoryCopyFromBuffer", WdfDeviceWdmGetDeviceObject(Device), status);
+        }
     }
+
+    WdfWaitLockRelease(pDeviceContext->configLock);
+
+    if (!NT_SUCCESS(status))
+        return status;
 
     //
     // Report how many bytes were copied
@@ -982,13 +1039,20 @@ Return Value:
 
         case 0x910: // Backward compatibility value of 	LOAD_POSITIONS
         case LOAD_POSITIONS:
-            status = WdfRequestRetrieveInputBuffer(Request, sizeof(PJOYSTICK_POSITION), &buffer, &bufSize);
+            // The whole structure must be present (this used to ask for the size of a pointer)
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(JOYSTICK_POSITION), &buffer, &bufSize);
             if (!NT_SUCCESS(status)) break;
+
+            if (!ControlDevContext || !ControlDevContext->hParentDevice) {
+                status = STATUS_NO_SUCH_DEVICE;
+                break;
+            }
 
             iReport = buffer;
             pDevContext = GetDeviceContext(ControlDevContext->hParentDevice);
 
-            LoadPositions(iReport, pDevContext, bufSize);
+            // Validates the device id in the report and the size of the buffer
+            status = LoadPositions(iReport, pDevContext, bufSize);
             break;
 
 
@@ -1367,97 +1431,155 @@ VOID vJoyEvtDevicePnpStateChange(
 }
 
 
-VOID
+/*
+    Copies the position data of a feeder into the context area of its device.
+
+    HOT PATH: called once per feeder update. One spin lock, no allocation.
+
+    The device id inside the report comes from user mode: it is validated here
+    before it is used as an index, and the device may have been removed (or not
+    yet created) by a concurrent UpdateCollections().
+
+    Returns:
+        STATUS_SUCCESS            data stored and marked as ready
+        STATUS_BUFFER_TOO_SMALL   buffer does not hold a JOYSTICK_POSITION
+        STATUS_NO_SUCH_DEVICE     id out of range or device not implemented
+
+    IRQL: <= DISPATCH_LEVEL
+*/
+NTSTATUS
 LoadPositions(PJOYSTICK_POSITION pPosition, PDEVICE_EXTENSION pDevContext, size_t buffsize)
 {
-    UNREFERENCED_PARAMETER(buffsize);
-
     int i;
+    PDEVICE_POSITION pos;
+
+    if (!pPosition || !pDevContext)
+        return STATUS_INVALID_PARAMETER;
+
+    if (buffsize < sizeof(JOYSTICK_POSITION))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    if (pPosition->bDevice < 1 || pPosition->bDevice > VJOY_MAX_N_DEVICES)
+        return STATUS_NO_SUCH_DEVICE;
 
     i = pPosition->bDevice-1; // Index is zero-based
 
-    WdfWaitLockAcquire(pDevContext->positionLock, NULL);
+    WdfSpinLockAcquire(pDevContext->positionLock);
 
-    // Clear 'dearty bit'
-    // This means that the position data should not be read (It is not ready)
-    pDevContext->PositionReady[i] = FALSE;
+    pos = pDevContext->positions[i];
+    if (!pos) {
+        WdfSpinLockRelease(pDevContext->positionLock);
+        return STATUS_NO_SUCH_DEVICE;
+    }
 
     // Copy position to context area
-    pDevContext->positions[i]->ValX = pPosition->wAxisX;
-    pDevContext->positions[i]->ValY = pPosition->wAxisY;
-    pDevContext->positions[i]->ValZ = pPosition->wAxisZ;
-    pDevContext->positions[i]->ValRX = pPosition->wAxisXRot;
-    pDevContext->positions[i]->ValRY = pPosition->wAxisYRot;
-    pDevContext->positions[i]->ValRZ = pPosition->wAxisZRot;
-    pDevContext->positions[i]->ValSlider = pPosition->wSlider;
-    pDevContext->positions[i]->ValDial = pPosition->wDial;
+    pos->ValX = pPosition->wAxisX;
+    pos->ValY = pPosition->wAxisY;
+    pos->ValZ = pPosition->wAxisZ;
+    pos->ValRX = pPosition->wAxisXRot;
+    pos->ValRY = pPosition->wAxisYRot;
+    pos->ValRZ = pPosition->wAxisZRot;
+    pos->ValSlider = pPosition->wSlider;
+    pos->ValDial = pPosition->wDial;
 
-    pDevContext->positions[i]->ValWheel = pPosition->wWheel;
-    pDevContext->positions[i]->ValAccelerator = pPosition->wAccelerator;
-    pDevContext->positions[i]->ValBrake = pPosition->wBrake;
-    pDevContext->positions[i]->ValClutch = pPosition->wClutch;
-    pDevContext->positions[i]->ValSteering = pPosition->wSteering;
-    pDevContext->positions[i]->ValThrottle = pPosition->wThrottle;
-    pDevContext->positions[i]->ValRudder = pPosition->wRudder;
-    pDevContext->positions[i]->ValAileron = pPosition->wAileron;
+    pos->ValWheel = pPosition->wWheel;
+    pos->ValAccelerator = pPosition->wAccelerator;
+    pos->ValBrake = pPosition->wBrake;
+    pos->ValClutch = pPosition->wClutch;
+    pos->ValSteering = pPosition->wSteering;
+    pos->ValThrottle = pPosition->wThrottle;
+    pos->ValRudder = pPosition->wRudder;
+    pos->ValAileron = pPosition->wAileron;
 
-    pDevContext->positions[i]->ValButtons = pPosition->lButtons;
-    pDevContext->positions[i]->ValButtonsEx1 = pPosition->lButtonsEx1;
-    pDevContext->positions[i]->ValButtonsEx2 = pPosition->lButtonsEx2;
-    pDevContext->positions[i]->ValButtonsEx3 = pPosition->lButtonsEx3;
+    pos->ValButtons = pPosition->lButtons;
+    pos->ValButtonsEx1 = pPosition->lButtonsEx1;
+    pos->ValButtonsEx2 = pPosition->lButtonsEx2;
+    pos->ValButtonsEx3 = pPosition->lButtonsEx3;
 
-    pDevContext->positions[i]->ValHats = pPosition->bHats;
-    pDevContext->positions[i]->ValHatsEx1 = pPosition->bHatsEx1;
-    pDevContext->positions[i]->ValHatsEx2 = pPosition->bHatsEx2;
-    pDevContext->positions[i]->ValHatsEx3 = pPosition->bHatsEx3;
+    pos->ValHats = pPosition->bHats;
+    pos->ValHatsEx1 = pPosition->bHatsEx1;
+    pos->ValHatsEx2 = pPosition->bHatsEx2;
+    pos->ValHatsEx3 = pPosition->bHatsEx3;
 
     // Set 'dearty bit'
     // This means that the position data is ready to be read
     pDevContext->PositionReady[i] = TRUE;
 
-    WdfWaitLockRelease(pDevContext->positionLock);
+    WdfSpinLockRelease(pDevContext->positionLock);
+
+    return STATUS_SUCCESS;
 }
 
-VOID GetPositions(PJOYSTICK_POSITION pPosition, PDEVICE_EXTENSION pDevContext, UCHAR id, size_t buffsize)
-{
-    UNREFERENCED_PARAMETER(buffsize);
+/*
+    Copies the current position data of device id (1-based) to pPosition.
+    Only the members that exist in the driver are written: the caller zeroes
+    the buffer first (see GET_POSITIONS).
 
+    Returns:
+        STATUS_SUCCESS            data copied
+        STATUS_BUFFER_TOO_SMALL   buffer does not hold a JOYSTICK_POSITION
+        STATUS_NO_SUCH_DEVICE     id out of range or device not implemented
+
+    IRQL: <= DISPATCH_LEVEL
+*/
+NTSTATUS
+GetPositions(PJOYSTICK_POSITION pPosition, PDEVICE_EXTENSION pDevContext, UCHAR id, size_t buffsize)
+{
     int i;
+    PDEVICE_POSITION pos;
+
+    if (!pPosition || !pDevContext)
+        return STATUS_INVALID_PARAMETER;
+
+    if (buffsize < sizeof(JOYSTICK_POSITION))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    if (id < 1 || id > VJOY_MAX_N_DEVICES)
+        return STATUS_NO_SUCH_DEVICE;
 
     i = id - 1; // Index is zero-based
 
-    WdfWaitLockAcquire(pDevContext->positionLock, NULL);
+    WdfSpinLockAcquire(pDevContext->positionLock);
+
+    pos = pDevContext->positions[i];
+    if (!pos) {
+        WdfSpinLockRelease(pDevContext->positionLock);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+
     pPosition->bDevice = id;
 
-    pPosition->wAxisX = pDevContext->positions[i]->ValX;
-    pPosition->wAxisY = pDevContext->positions[i]->ValY;
-    pPosition->wAxisZ = pDevContext->positions[i]->ValZ;
-    pPosition->wAxisXRot = pDevContext->positions[i]->ValRX;
-    pPosition->wAxisYRot = pDevContext->positions[i]->ValRY;
-    pPosition->wAxisZRot = pDevContext->positions[i]->ValRZ;
-    pPosition->wSlider = pDevContext->positions[i]->ValSlider;
-    pPosition->wDial = pDevContext->positions[i]->ValDial;
+    pPosition->wAxisX = pos->ValX;
+    pPosition->wAxisY = pos->ValY;
+    pPosition->wAxisZ = pos->ValZ;
+    pPosition->wAxisXRot = pos->ValRX;
+    pPosition->wAxisYRot = pos->ValRY;
+    pPosition->wAxisZRot = pos->ValRZ;
+    pPosition->wSlider = pos->ValSlider;
+    pPosition->wDial = pos->ValDial;
 
-    pPosition->wWheel = pDevContext->positions[i]->ValWheel;
-    pPosition->wAccelerator = pDevContext->positions[i]->ValAccelerator;
-    pPosition->wBrake = pDevContext->positions[i]->ValBrake;
-    pPosition->wClutch = pDevContext->positions[i]->ValClutch;
-    pPosition->wSteering = pDevContext->positions[i]->ValSteering;
-    pPosition->wThrottle = pDevContext->positions[i]->ValThrottle;
-    pPosition->wRudder = pDevContext->positions[i]->ValRudder;
-    pPosition->wAileron = pDevContext->positions[i]->ValAileron;
+    pPosition->wWheel = pos->ValWheel;
+    pPosition->wAccelerator = pos->ValAccelerator;
+    pPosition->wBrake = pos->ValBrake;
+    pPosition->wClutch = pos->ValClutch;
+    pPosition->wSteering = pos->ValSteering;
+    pPosition->wThrottle = pos->ValThrottle;
+    pPosition->wRudder = pos->ValRudder;
+    pPosition->wAileron = pos->ValAileron;
 
-    pPosition->lButtons = pDevContext->positions[i]->ValButtons;
-    pPosition->lButtonsEx1 = pDevContext->positions[i]->ValButtonsEx1;
-    pPosition->lButtonsEx2 = pDevContext->positions[i]->ValButtonsEx2;
-    pPosition->lButtonsEx3 = pDevContext->positions[i]->ValButtonsEx3;
+    pPosition->lButtons = pos->ValButtons;
+    pPosition->lButtonsEx1 = pos->ValButtonsEx1;
+    pPosition->lButtonsEx2 = pos->ValButtonsEx2;
+    pPosition->lButtonsEx3 = pos->ValButtonsEx3;
 
-    pPosition->bHats = pDevContext->positions[i]->ValHats;
-    pPosition->bHatsEx1 = pDevContext->positions[i]->ValHatsEx1;
-    pPosition->bHatsEx2 = pDevContext->positions[i]->ValHatsEx2;
-    pPosition->bHatsEx3 = pDevContext->positions[i]->ValHatsEx3;
+    pPosition->bHats = pos->ValHats;
+    pPosition->bHatsEx1 = pos->ValHatsEx1;
+    pPosition->bHatsEx2 = pos->ValHatsEx2;
+    pPosition->bHatsEx3 = pos->ValHatsEx3;
 
-    WdfWaitLockRelease(pDevContext->positionLock);
+    WdfSpinLockRelease(pDevContext->positionLock);
+
+    return STATUS_SUCCESS;
 }
 
 
@@ -1495,6 +1617,7 @@ PVOID GetReportDescriptorFromRegistry(USHORT* Size, USHORT* IdMask, USHORT* FFbm
     WCHAR					DeviceKeyName[NameSize];
     size_t					pcb = 0;
     USHORT					reportId = 0;
+    ULONG					dDescSizeRaw = 0;
 
     PAGED_CODE();
 
@@ -1596,7 +1719,19 @@ PVOID GetReportDescriptorFromRegistry(USHORT* Size, USHORT* IdMask, USHORT* FFbm
             continue;
         }
         RtlInitUnicodeString(&strDescSize, DESC_SIZE);
-        status = WdfRegistryQueryValue(KeyDevice, &strDescSize, 4, &dDescSize, NULL, NULL);
+        // The value is a DWORD: read it into a DWORD (it used to be read into a
+        // 16-bit variable, which overwrote two bytes of the stack).
+        // One descriptor, and all of them together, must fit in the 16-bit
+        // wReportLength of the HID descriptor.
+        dDescSizeRaw = 0;
+        dDescSize = 0;
+        status = WdfRegistryQueryValue(KeyDevice, &strDescSize, sizeof(dDescSizeRaw), &dDescSizeRaw, NULL, NULL);
+        if (NT_SUCCESS(status)) {
+            if (dDescSizeRaw > 0xFFFF || ((ULONG)dDescSizePrev + dDescSizeRaw) > 0xFFFF)
+                status = STATUS_INVALID_PARAMETER;
+            else
+                dDescSize = (USHORT)dDescSizeRaw;
+        }
         if (!NT_SUCCESS(status)) {
             TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "GetReportDescriptorFromRegistry: failed getting descriptorsize value, continue\n");
             //WdfRegistryClose(KeyParameters);
@@ -1652,8 +1787,10 @@ PVOID GetReportDescriptorFromRegistry(USHORT* Size, USHORT* IdMask, USHORT* FFbm
         SHORT ffbEnabled = ParsePIDCollectionForFFBInDescriptor((BYTE*)out + dDescSizePrev, dDescSize);
         TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "GetReportDescriptorFromRegistry: id=%d, ffb=%d\n", reportId, ffbEnabled);
 
-        // Check if this is a unique ID
-        if ((*IdMask) & (1<<(reportId-1))) {
+        // Check if this is a valid and unique ID
+        // (ParseIdInDescriptor returns 0 when the descriptor has no usable id:
+        // it must not be used as a shift count)
+        if (reportId < 1 || reportId > VJOY_MAX_N_DEVICES || ((*IdMask) & (1<<(reportId-1)))) {
             TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "GetReportDescriptorFromRegistry: unique ID, continue\n");
             WdfRegistryClose(KeyDevice);
             continue;
@@ -1945,9 +2082,35 @@ void InitializeDeviceContext(PDEVICE_EXTENSION   devContext)
         Ffb_ResetPIDData(devContext, id);
     }
 
+    for (int index = 0; index<VJOY_MAX_N_DEVICES; index++) {
+        devContext->PositionReady[index] = FALSE;
+        devContext->DeviceImplemented[index] = FALSE;
+        devContext->DeviceFileObject[index] = NULL;
+        devContext->FfbXferBusy[index] = 0;
+    }
+
+    devContext->ReadScanNext = 0;
     devContext->nDevices = 0;
     devContext->ReportDescriptor = NULL;
     devContext->positionLock = NULL;
+    devContext->configLock = NULL;
+}
+
+/*
+    Pool tag of the DEVICE_POSITION structure of device index (0-based): 'ID01' to 'ID16'
+*/
+ULONG vJoyPositionTag(int index)
+{
+    static const UCHAR	SerialL[VJOY_MAX_N_DEVICES] = { '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '1', '2', '3', '4', '5', '6' };
+    static const UCHAR	SerialH[VJOY_MAX_N_DEVICES] = { '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '1', '1', '1', '1', '1', '1' };
+    ULONG	Tag = '00DI';
+    UCHAR*	cTag = (UCHAR*)&Tag;
+
+    if (index >= 0 && index < VJOY_MAX_N_DEVICES) {
+        cTag[3] = SerialL[index];
+        cTag[2] = SerialH[index];
+    }
+    return Tag;
 }
 
 /*
@@ -1956,93 +2119,101 @@ void InitializeDeviceContext(PDEVICE_EXTENSION   devContext)
     These values may later be overriden by user-defined data
 */
 void InitializeDefaultDev(PDEVICE_EXTENSION   devContext)
+// IRQL: PASSIVE_LEVEL (reads the registry, allocates pageable pool)
 {
     int index, n;
-    UCHAR* cTag;
-    ULONG	Tag = '00DI';
-    const UCHAR	SerialL[16] = { '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '1', '2', '3', '4', '5', '6' };
-    const UCHAR	SerialH[16] = { '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '1', '1', '1', '1', '1', '1' };
     DEVICE_INIT_VALS data_buf;
+    PDEVICE_POSITION pos, old;
+    HID_REPORT_DESCRIPTOR* oldDescriptor;
 
-    cTag = (UCHAR*)&Tag;
-    n = devContext->nDevices = N_COLLECTIONS;
+    n = N_COLLECTIONS;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "InitializeDefaultDev: entering\n");
 
-    if (devContext->positionLock) {
-        WdfWaitLockAcquire(devContext->positionLock, NULL);
-    }
+    WdfSpinLockAcquire(devContext->positionLock);
+    devContext->nDevices = n;
+    WdfSpinLockRelease(devContext->positionLock);
 
-    // Create a DEVICE_POSITION structure for each hard-coded top-level collection
+    // Create a DEVICE_POSITION structure for each hard-coded top-level collection.
+    // Each structure is built privately (the registry cannot be read while the
+    // spin lock is held) and only then published under the lock.
     for (index = 0; index<n; index++) {
 
-        // Mark default device(s) as implemented
-        devContext->DeviceImplemented[index] = TRUE;
         TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "InitializeDefaultDev: enabling id=%d\n", index+1);
 
-        //id = index+1;
-        cTag[3] = SerialL[index];
-        cTag[2] = SerialH[index];
-        devContext->positions[index] = ExAllocatePoolWithTag(NonPagedPool, sizeof(DEVICE_POSITION), Tag);
-        if (!devContext->positions[index])
+        pos = ExAllocatePoolWithTag(NonPagedPool, sizeof(DEVICE_POSITION), vJoyPositionTag(index));
+        if (!pos)
             break;
+        RtlZeroMemory(pos, sizeof(DEVICE_POSITION));
 
         // Get initialization values (From device #0)
+        RtlZeroMemory(&data_buf, sizeof(data_buf));
         CalcInitValue(0, &data_buf);
 
         // Initialize all fields
-        devContext->positions[index]->ValX = data_buf.InitValAxis[0] * VJOY_AXIS_MAX_VALUE / 100 + 1;//0x7FFF/2+1;
-        devContext->positions[index]->ValY = data_buf.InitValAxis[1] * VJOY_AXIS_MAX_VALUE / 100 + 1;//0x7FFF/2+1;
-        devContext->positions[index]->ValZ = data_buf.InitValAxis[2] * VJOY_AXIS_MAX_VALUE / 100 + 1;//0x7FFF/2+1;
-        devContext->positions[index]->ValRX = data_buf.InitValAxis[3] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValRY = data_buf.InitValAxis[4] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValRZ = data_buf.InitValAxis[5] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValSlider = data_buf.InitValAxis[6] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValDial = data_buf.InitValAxis[7] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValX = data_buf.InitValAxis[0] * VJOY_AXIS_MAX_VALUE / 100 + 1;//0x7FFF/2+1;
+        pos->ValY = data_buf.InitValAxis[1] * VJOY_AXIS_MAX_VALUE / 100 + 1;//0x7FFF/2+1;
+        pos->ValZ = data_buf.InitValAxis[2] * VJOY_AXIS_MAX_VALUE / 100 + 1;//0x7FFF/2+1;
+        pos->ValRX = data_buf.InitValAxis[3] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValRY = data_buf.InitValAxis[4] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValRZ = data_buf.InitValAxis[5] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValSlider = data_buf.InitValAxis[6] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValDial = data_buf.InitValAxis[7] * VJOY_AXIS_MAX_VALUE / 100 + 1;
 
-        devContext->positions[index]->ValWheel = data_buf.InitValAxis[8] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValAccelerator = data_buf.InitValAxis[9] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValBrake = data_buf.InitValAxis[10] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValClutch = data_buf.InitValAxis[11] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValSteering = data_buf.InitValAxis[12] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValThrottle = data_buf.InitValAxis[13] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValRudder = data_buf.InitValAxis[14] * VJOY_AXIS_MAX_VALUE / 100 + 1;
-        devContext->positions[index]->ValAileron = data_buf.InitValAxis[15] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValWheel = data_buf.InitValAxis[8] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValAccelerator = data_buf.InitValAxis[9] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValBrake = data_buf.InitValAxis[10] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValClutch = data_buf.InitValAxis[11] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValSteering = data_buf.InitValAxis[12] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValThrottle = data_buf.InitValAxis[13] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValRudder = data_buf.InitValAxis[14] * VJOY_AXIS_MAX_VALUE / 100 + 1;
+        pos->ValAileron = data_buf.InitValAxis[15] * VJOY_AXIS_MAX_VALUE / 100 + 1;
 
         if (data_buf.InitValPov[0] == -1)
-            devContext->positions[index]->ValHats = (DWORD)-1;
+            pos->ValHats = (DWORD)-1;
         else
-            devContext->positions[index]->ValHats = data_buf.InitValPov[0] * 0x7FFF / 100 + 1;
+            pos->ValHats = data_buf.InitValPov[0] * 0x7FFF / 100 + 1;
 
         if (data_buf.InitValPov[1] == -1)
-            devContext->positions[index]->ValHatsEx1 = (DWORD)-1;
+            pos->ValHatsEx1 = (DWORD)-1;
         else
-            devContext->positions[index]->ValHatsEx1 = data_buf.InitValPov[1] * 0x7FFF / 100 + 1;
+            pos->ValHatsEx1 = data_buf.InitValPov[1] * 0x7FFF / 100 + 1;
 
         if (data_buf.InitValPov[2] == -1)
-            devContext->positions[index]->ValHatsEx2 = (DWORD)-1;
+            pos->ValHatsEx2 = (DWORD)-1;
         else
-            devContext->positions[index]->ValHatsEx2 = data_buf.InitValPov[2] * 0x7FFF / 100 + 1;
+            pos->ValHatsEx2 = data_buf.InitValPov[2] * 0x7FFF / 100 + 1;
 
         if (data_buf.InitValPov[3] == -1)
-            devContext->positions[index]->ValHatsEx3 = (DWORD)-1;
+            pos->ValHatsEx3 = (DWORD)-1;
         else
-            devContext->positions[index]->ValHatsEx3 = data_buf.InitValPov[3] * 0x7FFF / 100 + 1;
+            pos->ValHatsEx3 = data_buf.InitValPov[3] * 0x7FFF / 100 + 1;
 
-        devContext->positions[index]->ValButtons = ((DWORD*)(data_buf.ButtonMask))[0];
-        devContext->positions[index]->ValButtonsEx1 = ((DWORD*)(data_buf.ButtonMask))[1];
-        devContext->positions[index]->ValButtonsEx2 = ((DWORD*)(data_buf.ButtonMask))[2];
-        devContext->positions[index]->ValButtonsEx3 = ((DWORD*)(data_buf.ButtonMask))[3];
+        pos->ValButtons = ((DWORD*)(data_buf.ButtonMask))[0];
+        pos->ValButtonsEx1 = ((DWORD*)(data_buf.ButtonMask))[1];
+        pos->ValButtonsEx2 = ((DWORD*)(data_buf.ButtonMask))[2];
+        pos->ValButtonsEx3 = ((DWORD*)(data_buf.ButtonMask))[3];
+
+        // Publish: mark default device(s) as implemented
+        WdfSpinLockAcquire(devContext->positionLock);
+        old = devContext->positions[index];
+        devContext->positions[index] = pos;
+        devContext->DeviceImplemented[index] = TRUE;
+        WdfSpinLockRelease(devContext->positionLock);
+
+        if (old)
+            ExFreePoolWithTag(old, vJoyPositionTag(index));
     };
 
-    if (devContext->positionLock) {
-        WdfWaitLockRelease(devContext->positionLock);
-    }
-
     // Copy default HID Report Descriptor
+    oldDescriptor = devContext->ReportDescriptor;
     devContext->ReportDescriptor = ExAllocatePoolWithTag(PagedPool, sizeof(G_DefaultReportDescriptor), MEM_TAG_HIDRPRT);
-    if (!devContext->ReportDescriptor)
+    if (oldDescriptor)
+        ExFreePoolWithTag(oldDescriptor, MEM_TAG_HIDRPRT);
+    if (!devContext->ReportDescriptor) {
+        G_DefaultHidDescriptor.DescriptorList[0].wReportLength = 0;
         return;
+    }
     RtlCopyMemory(devContext->ReportDescriptor, G_DefaultReportDescriptor, sizeof(G_DefaultReportDescriptor));
 
     // Init HID Descriptor
@@ -2054,90 +2225,98 @@ void InitializeDefaultDev(PDEVICE_EXTENSION   devContext)
 
 /*
     Reset values of data structures representing virtual devices
+
+    IRQL: <= DISPATCH_LEVEL
 */
 void ResetDeviceControls(int id, PDEVICE_EXTENSION devContext, PDEVICE_INIT_VALS pdata_buf)
 {
     int index = id - 1;
+    PDEVICE_POSITION pos;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "ResetDeviceControls: Resetting device:%d [requested]\n", id);
 
     // Sanity check
-    if (!devContext || id < 1 || id > VJOY_MAX_N_DEVICES || !devContext->positions[index] || !pdata_buf)
+    if (!devContext || id < 1 || id > VJOY_MAX_N_DEVICES || !pdata_buf)
         return;
+
+    WdfSpinLockAcquire(devContext->positionLock);
 
     // Device exists?
-    if (!devContext->DeviceImplemented[index])
+    pos = devContext->positions[index];
+    if (!pos || !devContext->DeviceImplemented[index]) {
+        WdfSpinLockRelease(devContext->positionLock);
         return;
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "ResetDeviceControls: Resetting device:%d [granted]\n", id);
+    }
 
     // Initialize all fields
-    devContext->positions[index]->ValX = pdata_buf->InitValAxis[0] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
-    devContext->positions[index]->ValY = pdata_buf->InitValAxis[1] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
-    devContext->positions[index]->ValZ = pdata_buf->InitValAxis[2] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
-    devContext->positions[index]->ValRX = pdata_buf->InitValAxis[3] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValRY = pdata_buf->InitValAxis[4] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValRZ = pdata_buf->InitValAxis[5] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValSlider = pdata_buf->InitValAxis[6] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValDial = pdata_buf->InitValAxis[7] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValX = pdata_buf->InitValAxis[0] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
+    pos->ValY = pdata_buf->InitValAxis[1] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
+    pos->ValZ = pdata_buf->InitValAxis[2] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
+    pos->ValRX = pdata_buf->InitValAxis[3] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValRY = pdata_buf->InitValAxis[4] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValRZ = pdata_buf->InitValAxis[5] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValSlider = pdata_buf->InitValAxis[6] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValDial = pdata_buf->InitValAxis[7] * VJOY_AXIS_MAX_VALUE / 2 + 1;
 
-    devContext->positions[index]->ValWheel = pdata_buf->InitValAxis[8] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValAccelerator = pdata_buf->InitValAxis[9] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValBrake = pdata_buf->InitValAxis[10] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValClutch = pdata_buf->InitValAxis[11] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValSteering = pdata_buf->InitValAxis[12] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValThrottle = pdata_buf->InitValAxis[13] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValRudder = pdata_buf->InitValAxis[14] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-    devContext->positions[index]->ValAileron = pdata_buf->InitValAxis[15] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValWheel = pdata_buf->InitValAxis[8] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValAccelerator = pdata_buf->InitValAxis[9] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValBrake = pdata_buf->InitValAxis[10] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValClutch = pdata_buf->InitValAxis[11] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValSteering = pdata_buf->InitValAxis[12] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValThrottle = pdata_buf->InitValAxis[13] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValRudder = pdata_buf->InitValAxis[14] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+    pos->ValAileron = pdata_buf->InitValAxis[15] * VJOY_AXIS_MAX_VALUE / 2 + 1;
 
     if (pdata_buf->InitValPov[0] == -1)
-        devContext->positions[index]->ValHats = (DWORD)-1;
+        pos->ValHats = (DWORD)-1;
     else
-        devContext->positions[index]->ValHats = pdata_buf->InitValPov[0] * 35999 / 100;
+        pos->ValHats = pdata_buf->InitValPov[0] * 35999 / 100;
 
     if (pdata_buf->InitValPov[1] == -1)
-        devContext->positions[index]->ValHatsEx1 = (DWORD)-1;
+        pos->ValHatsEx1 = (DWORD)-1;
     else
-        devContext->positions[index]->ValHatsEx1 = pdata_buf->InitValPov[1] * 35999 / 100;
+        pos->ValHatsEx1 = pdata_buf->InitValPov[1] * 35999 / 100;
 
     if (pdata_buf->InitValPov[2] == -1)
-        devContext->positions[index]->ValHatsEx2 = (DWORD)-1;
+        pos->ValHatsEx2 = (DWORD)-1;
     else
-        devContext->positions[index]->ValHatsEx2 = pdata_buf->InitValPov[2] * 35999 / 100;
+        pos->ValHatsEx2 = pdata_buf->InitValPov[2] * 35999 / 100;
 
     if (pdata_buf->InitValPov[3] == -1)
-        devContext->positions[index]->ValHatsEx3 = (DWORD)-1;
+        pos->ValHatsEx3 = (DWORD)-1;
     else
-        devContext->positions[index]->ValHatsEx3 = pdata_buf->InitValPov[3] * 35999 / 100;
+        pos->ValHatsEx3 = pdata_buf->InitValPov[3] * 35999 / 100;
 
-    devContext->positions[index]->ValButtons = ((DWORD*)(pdata_buf->ButtonMask))[0];
-    devContext->positions[index]->ValButtonsEx1 = ((DWORD*)(pdata_buf->ButtonMask))[1];
-    devContext->positions[index]->ValButtonsEx2 = ((DWORD*)(pdata_buf->ButtonMask))[2];
-    devContext->positions[index]->ValButtonsEx3 = ((DWORD*)(pdata_buf->ButtonMask))[3];
+    pos->ValButtons = ((DWORD*)(pdata_buf->ButtonMask))[0];
+    pos->ValButtonsEx1 = ((DWORD*)(pdata_buf->ButtonMask))[1];
+    pos->ValButtonsEx2 = ((DWORD*)(pdata_buf->ButtonMask))[2];
+    pos->ValButtonsEx3 = ((DWORD*)(pdata_buf->ButtonMask))[3];
+
+    WdfSpinLockRelease(devContext->positionLock);
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "ResetDeviceControls: Resetting device:%d [granted]\n", id);
 }
 
 /*
     Initialize data structures representing virtual devices
+
+    IRQL: PASSIVE_LEVEL (reads the registry)
 */
 void InitializeDev(PDEVICE_EXTENSION devContext, USHORT Mask, USHORT FFBMask, BOOLEAN ResetOnly)
 {
     int index;
-    UCHAR* cTag;
-    ULONG	Tag = '00DI';
-    const UCHAR	SerialL[16] = { '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '1', '2', '3', '4', '5', '6' };
-    const UCHAR	SerialH[16] = { '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '1', '1', '1', '1', '1', '1' };
     DEVICE_INIT_VALS data_buf;
-
-    cTag = (UCHAR*)&Tag;
-    devContext->nDevices = 0;
+    PDEVICE_POSITION pos, old;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "InitializeDev: entering with mask=0x%x FFBMask=0x%x, ResetOnly=0x%x\n", Mask, FFBMask, ResetOnly);
 
-    if (devContext->positionLock) {
-        WdfWaitLockAcquire(devContext->positionLock, NULL);
-    }
+    WdfSpinLockAcquire(devContext->positionLock);
+    devContext->nDevices = 0;
+    WdfSpinLockRelease(devContext->positionLock);
 
-    // Create a DEVICE_POSITION structure for each hard-coded top-level collection
+    // Create a DEVICE_POSITION structure for each top-level collection.
+    // Each structure is built privately (the registry cannot be read while the
+    // spin lock is held) and only then published under the lock.
     for (index = 0; index<VJOY_MAX_N_DEVICES; index++) {
 
         // Mask bit will give implemented status
@@ -2149,60 +2328,50 @@ void InitializeDev(PDEVICE_EXTENSION devContext, USHORT Mask, USHORT FFBMask, BO
             continue;
         }
 
-        // Initially - no file objects associated with the device
-        devContext->DeviceFileObject[index] = NULL;
-
-        devContext->nDevices++;
-        devContext->DeviceImplemented[index] = TRUE;
         TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "InitializeDev: enabling id=%d\n", index+1);
 
         if ((FFBMask >> index) & 1) {
 #ifdef VJOY_HAS_FFB
             TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "InitializeDev: enabling FFB for id=%d\n", index+1);
-            //FfbActiveSet(TRUE, index+1, devContext);
 #else
             TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "InitializeDev: asked for FFB but disabled in driver!! id=%d\n", index+1);
-            //FfbActiveSet(FALSE, index+1, devContext);
 #endif
         } else {
             TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "InitializeDev: disabling FFB for id=%d\n", index+1);
-            //FfbActiveSet(FALSE, index+1, devContext);
         }
 
-        cTag[3] = SerialL[index];
-        cTag[2] = SerialH[index];
-        devContext->positions[index] = ExAllocatePoolWithTag(NonPagedPool, sizeof(DEVICE_POSITION), Tag);
+        pos = ExAllocatePoolWithTag(NonPagedPool, sizeof(DEVICE_POSITION), vJoyPositionTag(index));
         // Check device's position struct was allocated
-        if (!devContext->positions[index]) {
+        if (!pos) {
             // We got an error here
             TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "InitializeDev: error for id=%d, position struct not allocated!\n", index);
             break;
         }
+        // Zeroed: not every member is written below (discrete POV case)
+        RtlZeroMemory(pos, sizeof(DEVICE_POSITION));
 
         // Get initialization values
+        RtlZeroMemory(&data_buf, sizeof(data_buf));
         CalcInitValue((USHORT)index + 1, &data_buf);
 
         // Initialize all fields
-        devContext->positions[index]->ValX = data_buf.InitValAxis[0] * VJOY_AXIS_MAX_VALUE / 2 +1;//0x7FFF/2+1;
-        devContext->positions[index]->ValY = data_buf.InitValAxis[1] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
-        devContext->positions[index]->ValZ = data_buf.InitValAxis[2] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
-        devContext->positions[index]->ValRX = data_buf.InitValAxis[3] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValRY = data_buf.InitValAxis[4] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValRZ = data_buf.InitValAxis[5] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValSlider = data_buf.InitValAxis[6] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValDial = data_buf.InitValAxis[7] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValX = data_buf.InitValAxis[0] * VJOY_AXIS_MAX_VALUE / 2 +1;//0x7FFF/2+1;
+        pos->ValY = data_buf.InitValAxis[1] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
+        pos->ValZ = data_buf.InitValAxis[2] * VJOY_AXIS_MAX_VALUE / 2 + 1;//0x7FFF/2+1;
+        pos->ValRX = data_buf.InitValAxis[3] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValRY = data_buf.InitValAxis[4] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValRZ = data_buf.InitValAxis[5] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValSlider = data_buf.InitValAxis[6] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValDial = data_buf.InitValAxis[7] * VJOY_AXIS_MAX_VALUE / 2 + 1;
         // Should be 0?
-        devContext->positions[index]->ValWheel = data_buf.InitValAxis[8] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValAccelerator = data_buf.InitValAxis[9] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValBrake = data_buf.InitValAxis[10] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValClutch = data_buf.InitValAxis[11] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValSteering = data_buf.InitValAxis[12] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValThrottle = data_buf.InitValAxis[13] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValRudder = data_buf.InitValAxis[14] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-        devContext->positions[index]->ValAileron = data_buf.InitValAxis[15] * VJOY_AXIS_MAX_VALUE / 2 + 1;
-
-        // Mark position data as ready to be read
-        devContext->PositionReady[index] = TRUE;
+        pos->ValWheel = data_buf.InitValAxis[8] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValAccelerator = data_buf.InitValAxis[9] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValBrake = data_buf.InitValAxis[10] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValClutch = data_buf.InitValAxis[11] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValSteering = data_buf.InitValAxis[12] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValThrottle = data_buf.InitValAxis[13] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValRudder = data_buf.InitValAxis[14] * VJOY_AXIS_MAX_VALUE / 2 + 1;
+        pos->ValAileron = data_buf.InitValAxis[15] * VJOY_AXIS_MAX_VALUE / 2 + 1;
 
         // Test if the initialization values refer to Discrete POVs
         // The sign of Discrete POV initialization is value in the range 0x80-0x8F
@@ -2213,7 +2382,7 @@ void InitializeDev(PDEVICE_EXTENSION devContext, USHORT Mask, USHORT FFBMask, BO
             ((data_buf.InitValPov[2] >> 4) == 8) ||
             ((data_buf.InitValPov[3] >> 4) == 8)
             )
-            devContext->positions[index]->ValHats =
+            pos->ValHats =
             ((data_buf.InitValPov[0] & 0xF) << 0) +
             ((data_buf.InitValPov[1] & 0xF) << 4) +
             ((data_buf.InitValPov[2] & 0xF) << 8) +
@@ -2223,37 +2392,52 @@ void InitializeDev(PDEVICE_EXTENSION devContext, USHORT Mask, USHORT FFBMask, BO
         // These are Continuous POVs
         else {
             if (data_buf.InitValPov[0] == -1)
-                devContext->positions[index]->ValHats = (DWORD)-1;
+                pos->ValHats = (DWORD)-1;
             else
-                devContext->positions[index]->ValHats = data_buf.InitValPov[0] * 35999 / 100;
+                pos->ValHats = data_buf.InitValPov[0] * 35999 / 100;
 
             if (data_buf.InitValPov[1] == -1)
-                devContext->positions[index]->ValHatsEx1 = (DWORD)-1;
+                pos->ValHatsEx1 = (DWORD)-1;
             else
-                devContext->positions[index]->ValHatsEx1 = data_buf.InitValPov[1] * 35999 / 100;
+                pos->ValHatsEx1 = data_buf.InitValPov[1] * 35999 / 100;
 
             if (data_buf.InitValPov[2] == -1)
-                devContext->positions[index]->ValHatsEx2 = (DWORD)-1;
+                pos->ValHatsEx2 = (DWORD)-1;
             else
-                devContext->positions[index]->ValHatsEx2 = data_buf.InitValPov[2] * 35999 / 100;
+                pos->ValHatsEx2 = data_buf.InitValPov[2] * 35999 / 100;
 
             if (data_buf.InitValPov[3] == -1)
-                devContext->positions[index]->ValHatsEx3 = (DWORD)-1;
+                pos->ValHatsEx3 = (DWORD)-1;
             else
-                devContext->positions[index]->ValHatsEx3 = data_buf.InitValPov[3] * 35999 / 100;
+                pos->ValHatsEx3 = data_buf.InitValPov[3] * 35999 / 100;
         };
 
-        devContext->positions[index]->ValButtons = ((DWORD*)(data_buf.ButtonMask))[0];
-        devContext->positions[index]->ValButtonsEx1 = ((DWORD*)(data_buf.ButtonMask))[1];
-        devContext->positions[index]->ValButtonsEx2 = ((DWORD*)(data_buf.ButtonMask))[2];
-        devContext->positions[index]->ValButtonsEx3 = ((DWORD*)(data_buf.ButtonMask))[3];
+        pos->ValButtons = ((DWORD*)(data_buf.ButtonMask))[0];
+        pos->ValButtonsEx1 = ((DWORD*)(data_buf.ButtonMask))[1];
+        pos->ValButtonsEx2 = ((DWORD*)(data_buf.ButtonMask))[2];
+        pos->ValButtonsEx3 = ((DWORD*)(data_buf.ButtonMask))[3];
+
+
+        // Publish the new device
+        WdfSpinLockAcquire(devContext->positionLock);
+        old = devContext->positions[index];
+        devContext->positions[index] = pos;
+
+        // Initially - no file objects associated with the device
+        devContext->DeviceFileObject[index] = NULL;
+
+        devContext->nDevices++;
+        devContext->DeviceImplemented[index] = TRUE;
+
+        // Mark position data as ready to be read
+        devContext->PositionReady[index] = TRUE;
+        WdfSpinLockRelease(devContext->positionLock);
+
+        if (old)
+            ExFreePoolWithTag(old, vJoyPositionTag(index));
 
         TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "InitializeDev: id=%d was initialized with default position values\n", index+1);
 
-    }
-
-    if (devContext->positionLock) {
-        WdfWaitLockRelease(devContext->positionLock);
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "InitializeDev: leaving with %d devices initialized\n", devContext->nDevices);
@@ -2264,39 +2448,52 @@ void InitializeDev(PDEVICE_EXTENSION devContext, USHORT Mask, USHORT FFBMask, BO
 
 /*
     Remove data structures representing virtual devices
+
+    The position structures are detached under the spin lock and freed after
+    it is released, so no other thread can be using one while it is freed.
+
+    IRQL: PASSIVE_LEVEL (frees pageable pool)
 */
 void CleanUpDev(PDEVICE_EXTENSION   devContext)
 {
     int index;
-    UCHAR* cTag;
-    ULONG	Tag = '00DI';
-    const UCHAR	SerialL[16] = { '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '1', '2', '3', '4', '5', '6' };
-    const UCHAR	SerialH[16] = { '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '1', '1', '1', '1', '1', '1' };
-    LONGLONG timeout = 0;
+    PDEVICE_POSITION old[VJOY_MAX_N_DEVICES];
+    HID_REPORT_DESCRIPTOR* oldDescriptor;
 
-    cTag = (UCHAR*)&Tag;
+    if (!devContext)
+        return;
 
+    RtlZeroMemory(old, sizeof(old));
 
-    // Destroy and init DEVICE_POSITION structure for each hard-coded top-level collection
-    if (STATUS_SUCCESS == WdfWaitLockAcquire(devContext->positionLock, &timeout)) {
-        for (index = 0; index<VJOY_MAX_N_DEVICES; index++) {
-            if (devContext->positions[index]) {
-                cTag[3] = SerialL[index];
-                cTag[2] = SerialH[index];
-                ExFreePoolWithTag(devContext->positions[index], Tag);
-                devContext->positions[index] = NULL;
-            };
-        };
-        WdfWaitLockRelease(devContext->positionLock);
+    // Detach DEVICE_POSITION structure of each top-level collection.
+    // The lock does not exist if the creation of the device failed early; in
+    // that case nothing else can reach the context.
+    if (devContext->positionLock)
+        WdfSpinLockAcquire(devContext->positionLock);
+
+    for (index = 0; index<VJOY_MAX_N_DEVICES; index++) {
+        old[index] = devContext->positions[index];
+        devContext->positions[index] = NULL;
+        devContext->PositionReady[index] = FALSE;
     };
     devContext->nDevices = 0;
 
+    if (devContext->positionLock)
+        WdfSpinLockRelease(devContext->positionLock);
+
+    // Destroy them
+    for (index = 0; index<VJOY_MAX_N_DEVICES; index++) {
+        if (old[index])
+            ExFreePoolWithTag(old[index], vJoyPositionTag(index));
+    };
+
 
     // Free HID Report Descriptor
-    if (devContext->ReportDescriptor) {
+    oldDescriptor = devContext->ReportDescriptor;
+    if (oldDescriptor) {
         G_DefaultHidDescriptor.DescriptorList[0].wReportLength = 0;
-        ExFreePoolWithTag(devContext->ReportDescriptor, MEM_TAG_HIDRPRT);
         devContext->ReportDescriptor = NULL;
+        ExFreePoolWithTag(oldDescriptor, MEM_TAG_HIDRPRT);
     };
 }
 
@@ -2393,41 +2590,27 @@ VOID  FfbNotifyWrite(
 )
 // Called whenever the WriteQ (FfbWriteQ[]) is ready.
 // (Ready means that a first request has arrived)
-// This function tests that the ReadQ (FfbReadQ[]) has a pending request.
-// If so - it calls the main transfer function
+// Starts the transfer; it does nothing if the ReadQ (FfbReadQ[]) has no pending request.
+// IRQL: <= DISPATCH_LEVEL
 {
     PDEVICE_EXTENSION           devContext = NULL;
-    ULONG						QueueRequests;
     PFFB_QUEUE_EXTENSION		queueContext;
     int							id;
 
     devContext = (PDEVICE_EXTENSION)Context;
+    if (!devContext)
+        return;
 
     // Extract the device ID from the queue	and test it for legal value (1-16)
     queueContext = GetFfbQueuContext(Queue);
     if (!queueContext)
         return;
     id = queueContext->DeviceID;
-    if (id<1 || id>16)
+    if (id<1 || id>VJOY_MAX_N_DEVICES)
         return;
-
-#if 0
-    // FFB Active?
-    if (!devContext->FfbActive)
-        return;
-
-#endif // 0
-
-    // Other queue has a pending request?
-    WdfIoQueueGetState(devContext->FfbReadQ[id-1], &QueueRequests, NULL);
-    if (!QueueRequests)
-        return;
-
 
     // OK - start transfer
-    WdfWaitLockAcquire(devContext->FfbXferLock, NULL);
-    FfbTransferData(devContext, id);
-    WdfWaitLockRelease(devContext->FfbXferLock);
+    FfbKickTransfer(devContext, id);
 }
 
 VOID FfbNotifyRead(
@@ -2436,41 +2619,59 @@ VOID FfbNotifyRead(
 )
 // Called whenever the ReadQ (FfbReadQ[]) is ready.
 // (Ready means that a first request has arrived)
-// This function tests that the WriteQ (FfbWriteQ[]) has a pending request.
-// If so - it calls the main transfer function
+// Starts the transfer; it does nothing if the WriteQ (FfbWriteQ[]) has no pending request.
+// IRQL: <= DISPATCH_LEVEL
 {
     PDEVICE_EXTENSION           devContext = NULL;
-    ULONG						QueueRequests;
     PFFB_QUEUE_EXTENSION		queueContext;
     int							id;
 
     devContext = (PDEVICE_EXTENSION)Context;
+    if (!devContext)
+        return;
 
     // Extract the device ID from the queue	and test it for legal value (1-16)
     queueContext = GetFfbQueuContext(Queue);
     if (!queueContext)
         return;
     id = queueContext->DeviceID;
-    if (id<1 || id>16)
-        return;
-
-#if 0
-    // FFB Active?
-    if (!devContext->FfbActive)
-        return;
-
-#endif // 0
-
-    // Other queue has a pending request?
-    //WdfIoQueueGetState(devContext->FfbWriteQ[id-1], &QueueRequests, NULL);
-    WdfIoQueueGetState(devContext->FfbReadQ[id-1], &QueueRequests, NULL);
-    if (!QueueRequests)
+    if (id<1 || id>VJOY_MAX_N_DEVICES)
         return;
 
     // OK - start transfer
-    WdfWaitLockAcquire(devContext->FfbXferLock, NULL);
-    FfbTransferData(devContext, id);
-    WdfWaitLockRelease(devContext->FfbXferLock);
+    FfbKickTransfer(devContext, id);
+}
+
+VOID FfbKickTransfer(
+    PDEVICE_EXTENSION devContext,
+    int 			  id
+)
+// Runs FfbTransferData() for device id, making sure that it is never running
+// on two threads at once for the same device - without holding a lock.
+//
+// The first caller that takes the gate from 0 to 1 owns the transfer. A caller
+// that finds the gate taken leaves its increment behind and returns: the owner
+// sees it when it gives the gate back and runs one more pass, so a request
+// that arrived while the owner was finishing is never left behind.
+//
+// Because no lock is held while requests are completed, this is safe at
+// DISPATCH_LEVEL and when a completion routine sends a new FFB request down
+// on the same thread (that nested call simply finds the gate taken).
+// IRQL: <= DISPATCH_LEVEL
+{
+    volatile LONG* gate;
+
+    if (!devContext || id<1 || id>VJOY_MAX_N_DEVICES)
+        return;
+
+    gate = &devContext->FfbXferBusy[id - 1];
+
+    if (InterlockedIncrement(gate) != 1)
+        return;
+
+    do {
+        FfbTransferData(devContext, id);
+    } while (InterlockedDecrement(gate) != 0);
 }
 
 VOID FfbTransferData(
@@ -2479,34 +2680,70 @@ VOID FfbTransferData(
 )
 // This is where the WriteQ to ReadQ data transfer occurs.
 // The transfer continues until one of the queues is empty.
+//
+// HOT PATH for Force Feedback: no allocation, no lock held while the requests
+// are completed, one copy of the report into the buffer of the feeder.
+//
+// Call it through FfbKickTransfer() only: it must not be re-entered for the
+// same device.
+// IRQL: <= DISPATCH_LEVEL
 {
-    BOOLEAN					DataExist = FALSE;
     NTSTATUS				status = STATUS_SUCCESS;
+    NTSTATUS				requeueStatus;
     WDFREQUEST				WriteRequest, ReadRequest;
     PHID_XFER_PACKET		transferPacket = NULL;
-    ULONG					DataSize = 0;
+    ULONG					DataSize;
+    ULONG					ReportLen;
     ULONG					Cmd;
     WDF_REQUEST_PARAMETERS	Params;
-    unsigned int			bytesToCopy;
+    size_t					bytesToCopy;
     size_t					bytesReturned;
     PUCHAR					ReadBuffer = NULL;
-    BOOLEAN					ReadQueueReady = FALSE, WriteQueueReady = FALSE;
     ULONG					QueueRequests;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_FFB, "FfbTransferData Enter\n");
 
+    if (!devContext || id<1 || id>VJOY_MAX_N_DEVICES)
+        return;
+
     ///////////  Loop ///////////////////////////////////////
-    do {
+    for (;;) {
+        // Nothing to do unless the feeder is waiting for data
+        QueueRequests = 0;
+        WdfIoQueueGetState(devContext->FfbReadQ[id - 1], &QueueRequests, NULL);
+        if (!QueueRequests)
+            return;
+
         // Get a Write request
         status = WdfIoQueueRetrieveNextRequest(devContext->FfbWriteQ[id - 1], &WriteRequest);
         if (!NT_SUCCESS(status))
             return;
 
+        // Get the Read request
+        status = WdfIoQueueRetrieveNextRequest(devContext->FfbReadQ[id - 1], &ReadRequest);
+        if (!NT_SUCCESS(status)) {
+            // The feeder went away between the test above and now.
+            // Keep the write for its next read rather than failing it.
+            requeueStatus = WdfRequestRequeue(WriteRequest);
+            if (!NT_SUCCESS(requeueStatus))
+                WdfRequestComplete(WriteRequest, requeueStatus);
+            return;
+        };
+
+        // From here on this function owns both requests: every path below
+        // completes (or requeues) both of them.
+
         // Get data from the Write request
         transferPacket = (PHID_XFER_PACKET)WdfRequestWdmGetIrp(WriteRequest)->UserBuffer;
-        if (!transferPacket)
-            return;
-
+        if (!transferPacket || !transferPacket->reportBuffer || transferPacket->reportBufferLen == 0) {
+            // Malformed write: fail it and let the feeder wait for the next one
+            WdfRequestComplete(WriteRequest, STATUS_INVALID_PARAMETER);
+            requeueStatus = WdfRequestRequeue(ReadRequest);
+            if (!NT_SUCCESS(requeueStatus))
+                WdfRequestComplete(ReadRequest, requeueStatus);
+            continue;
+        }
+        ReportLen = transferPacket->reportBufferLen;
 
         // Get the command from the Write request
         WDF_REQUEST_PARAMETERS_INIT(&Params);
@@ -2515,81 +2752,56 @@ VOID FfbTransferData(
 
         TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "FfbTransferData IoControlCode=%x\n", Cmd);
 
-        // Calculate the size of the Read data packet
-        DataSize += sizeof(ULONG);						// Size of packet
-        DataSize += sizeof(ULONG);						// Cmd
-        DataSize += transferPacket->reportBufferLen;	// Raw data (First byte is report ID)
-
-        // Get the Read request
-        status = WdfIoQueueRetrieveNextRequest(devContext->FfbReadQ[id - 1], &ReadRequest);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(WriteRequest, status);
-            return;
-        };
+        // Calculate the size of the Read data packet (for this packet only:
+        // the size must not accumulate from one packet to the next)
+        DataSize = sizeof(ULONG);		// Size of packet
+        DataSize += sizeof(ULONG);		// Cmd
+        DataSize += ReportLen;			// Raw data (First byte is report ID)
 
         // Calculate size of Read data
         WDF_REQUEST_PARAMETERS_INIT(&Params);
         WdfRequestGetParameters(ReadRequest, &Params);
-        bytesToCopy = (unsigned int)Params.Parameters.DeviceIoControl.OutputBufferLength;
+        bytesToCopy = Params.Parameters.DeviceIoControl.OutputBufferLength;
         if (bytesToCopy < DataSize) {
             status = STATUS_BUFFER_TOO_SMALL;
             WdfRequestComplete(WriteRequest, status);
             WdfRequestComplete(ReadRequest, status);
-            return;
+            continue;
         };
 
         // Get Read request output buffer
-        status = WdfRequestRetrieveOutputBuffer(ReadRequest, bytesToCopy, (PVOID)&ReadBuffer, &bytesReturned);
+        ReadBuffer = NULL;
+        bytesReturned = 0;
+        status = WdfRequestRetrieveOutputBuffer(ReadRequest, DataSize, (PVOID*)&ReadBuffer, &bytesReturned);
+        if (NT_SUCCESS(status) && (!ReadBuffer || bytesReturned < DataSize))
+            status = STATUS_BUFFER_TOO_SMALL;
         if (!NT_SUCCESS(status)) {
             WdfRequestComplete(WriteRequest, status);
             WdfRequestComplete(ReadRequest, status);
-            return;
+            continue;
         };
 
         // Copy data to Read request output buffer
-        if (bytesReturned >= 4) {
-            memcpy((PUCHAR)&(ReadBuffer[0]), (PUCHAR)&DataSize, sizeof(ULONG));
-            memcpy((PUCHAR)&(ReadBuffer[sizeof(ULONG)]), (PUCHAR)&Cmd, sizeof(ULONG));
-            memcpy((PUCHAR)&(ReadBuffer[2 * sizeof(ULONG)]), transferPacket->reportBuffer, transferPacket->reportBufferLen);
-        };
+        RtlCopyMemory(&(ReadBuffer[0]), &DataSize, sizeof(ULONG));
+        RtlCopyMemory(&(ReadBuffer[sizeof(ULONG)]), &Cmd, sizeof(ULONG));
+        RtlCopyMemory(&(ReadBuffer[2 * sizeof(ULONG)]), transferPacket->reportBuffer, ReportLen);
 
+        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "FfbTransferData transferPacket DataSize=%d, id=%x len=%d\n",
+                    DataSize, transferPacket->reportId, ReportLen);
 
         // Intercept Ffb Create New Effect and Free Effect
-
-        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "FfbTransferData transferPacket DataSize=%d, id=%x len=%d  buf=",
-                    DataSize, transferPacket->reportId, transferPacket->reportBufferLen);
-        for (ULONG i = 0; i<transferPacket->reportBufferLen; i++) {
-            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "%x ",
-                        transferPacket->reportBuffer[i]
-            );
-        }
-        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "\n");
-
         Ffb_ProcessPacket(devContext, id, ReadBuffer);
 
+        // transferPacket belongs to the Write request: it must not be touched
+        // after that request is completed.
+        transferPacket = NULL;
 
         // Complete Read request
-        WdfRequestCompleteWithInformation(ReadRequest, status, bytesReturned);
+        WdfRequestCompleteWithInformation(ReadRequest, STATUS_SUCCESS, bytesReturned);
 
         // Complete Write Request
-        WdfRequestCompleteWithInformation(WriteRequest, status, transferPacket->reportBufferLen);
-
-        // Ready to next transfer?
-        WdfIoQueueGetState(devContext->FfbReadQ[id - 1], &QueueRequests, NULL);
-        if (QueueRequests)
-            ReadQueueReady = TRUE;
-        else
-            ReadQueueReady = FALSE;
-        WdfIoQueueGetState(devContext->FfbWriteQ[id - 1], &QueueRequests, NULL);
-        if (QueueRequests)
-            WriteQueueReady = TRUE;
-        else
-            WriteQueueReady = FALSE;
-        DataExist = ReadQueueReady && WriteQueueReady;
-
-        TraceEvents(TRACE_LEVEL_INFORMATION, DBG_FFB, "FfbTransferData dataexist=%d\n", DataExist);
-
-    } while (DataExist);
+        WdfRequestCompleteWithInformation(WriteRequest, STATUS_SUCCESS, ReportLen);
+    }
     ///////////  Loop ///////////////////////////////////////
 }
 
@@ -2705,7 +2917,9 @@ void Ffb_BlockIndexFree(
 {
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_FFB, "FfbBlockIndexFree: entering\n");
     PFFB_DEVICE_PID pid = &(devContext->FfbPIDData[id-1]);
-    if (EffectID<1 || EffectID >= VJOY_FFB_MAX_EFFECTS_BLOCK_INDEX) {
+    // Valid effect block indexes are 1 to VJOY_FFB_MAX_EFFECTS_BLOCK_INDEX inclusive
+    // (the last one used to be rejected and could never be freed)
+    if (EffectID<1 || EffectID > VJOY_FFB_MAX_EFFECTS_BLOCK_INDEX) {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_FFB, "FfbBlockIndexFree: error wrong eid=%d\n", EffectID);
         return;
     }
@@ -2731,8 +2945,10 @@ BYTE Ffb_GetNextFreeEffect(
     PFFB_DEVICE_PID pid = &(devContext->FfbPIDData[id-1]);
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_FFB, "FfbGetNextFreeEffect: enter with id=%d, NextEID=%d\n", id, pid->NextFreeEID);
 
-    // Check for effect full
-    if (pid->NextFreeEID > VJOY_FFB_MAX_EFFECTS_BLOCK_INDEX) {
+    // Check for effect full.
+    // NextFreeEID can be written by the feeder (SET_FFB_PID_DATA), so its lower
+    // bound is checked as well before it is used as an index.
+    if (pid->NextFreeEID < VJOY_FFB_FIRST_EFFECT_ID || pid->NextFreeEID > VJOY_FFB_MAX_EFFECTS_BLOCK_INDEX) {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_FFB, "FfbGetNextFreeEffect: full! (NextEID=%d)\n", pid->NextFreeEID);
         return 0;
     }
@@ -2797,81 +3013,83 @@ BYTE Ffb_GetNumUsedEffect(
  This is because current FFB design only allows single direction communication,
  ie: FFB packets can only be send to feeder application, and cannot go back to
  driver.
+
+ buffer is the packet as it is handed to the feeder:
+    [0..3]  total size in bytes (header included)
+    [4..7]  IOCTL code of the write request
+    [8.. ]  HID report (first byte is the report id)
+ The size comes from FfbTransferData(), which made sure that the buffer holds
+ that many bytes; no byte beyond it is read or written here.
+
+ IRQL: <= DISPATCH_LEVEL
  */
 BOOLEAN Ffb_ProcessPacket(
     PDEVICE_EXTENSION   devContext,
     int                 id,
     PUCHAR              buffer)
 {
-    // Routine validity checks
-    PFFB_DEVICE_PID pid = &(devContext->FfbPIDData[id-1]);
+    PFFB_DEVICE_PID pid;
     ULONG len = 0;
     ULONG cmd = 0;
+    ULONG packetLen;
+    PUCHAR packet;
+    BYTE tp;
+    BYTE eid;
+    int numUsed;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_FFB, "Ffb_ProcessPacket: entering\n");
 
-    //KdBreakPoint();
-    if (!buffer)
+    // Routine validity checks
+    if (!devContext || !buffer || id < 1 || id > VJOY_MAX_N_DEVICES)
         return FALSE;
 
-    memcpy((PUCHAR)&len, (PUCHAR)&(buffer[0]), sizeof(ULONG));
-    memcpy((PUCHAR)&cmd, (PUCHAR)&(buffer[sizeof(ULONG)]), sizeof(ULONG));
+    pid = &(devContext->FfbPIDData[id-1]);
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "Ffb_ProcessPacket: before len=%d, cmd=%x buf=", len, cmd);
+    RtlCopyMemory(&len, &(buffer[0]), sizeof(ULONG));
+    RtlCopyMemory(&cmd, &(buffer[sizeof(ULONG)]), sizeof(ULONG));
 
-    if (len<8)
+    // Header plus at least the report id
+    if (len < (2*sizeof(ULONG) + 1))
         return FALSE;
 
-    PUCHAR packet = (PUCHAR)&buffer[2*sizeof(ULONG)];
-    for (ULONG i = 0; i<(len-8); i++) {
-        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "%x ",
-                    packet[i]
-        );
-    }
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "\n");
-
-
+    packet = &buffer[2*sizeof(ULONG)];
+    packetLen = len - (ULONG)(2*sizeof(ULONG));
 
     // Get the type
-    BYTE tp = (packet[0]) & 0x0F;
-    BYTE DeviceID = ((packet[0]&0xF0) >> 4);
+    tp = (packet[0]) & 0x0F;
     // This is a feature then mark it as such
     if (cmd == 0xb0191) // IOCTL_HID_SET_FEATURE ?
         tp += 0x10;
 
-    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_FFB, "Ffb_ProcessPacket: id=%d DeviceID=%d tp=%x\n", id, DeviceID, tp);
+    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_FFB, "Ffb_ProcessPacket: id=%d len=%d cmd=%x tp=%x\n", id, len, cmd, tp);
 
     // Now catches (filters) packets data when PID block ionformation is needed
-    // from driver side
+    // from driver side.
+    // The PID data is shared with vJoyGetFeature() and GET/SET_FFB_PID_DATA.
+    WdfSpinLockAcquire(devContext->positionLock);
+
     switch (tp) {
         // Next are write reports
 
         case HID_ID_CTRLREP:
         {
             // Catch PID control report
-            BYTE Control = packet[1];
-            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "Ffb_ProcessPacket: PID DEVICE CONTROL=%d\n", Control);
-            switch (Control) {
-                // CTRL_DEVRST
-                // Device Reset– Clears any device paused condition, enables all actuators and clears all effects from memory.
-                case 4:
-                {
-                    Ffb_ResetPIDData(devContext, id);
-                    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "Ffb_ProcessPacket: PID RESET !\n");
-                } break;
-            }
+            // CTRL_DEVRST (4)
+            // Device Reset - Clears any device paused condition, enables all actuators and clears all effects from memory.
+            if (packetLen >= 2 && packet[1] == 4)
+                Ffb_ResetPIDData(devContext, id);
         } break;
 
         case HID_ID_BLKFRREP:
         {
             // Catch Block free report
-            BYTE eid = packet[1];
-            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "Ffb_ProcessPacket: BLOCK FREE eid=%d\n", eid);
-            Ffb_BlockIndexFree(devContext, id, eid);
-            // Update PID block
-            int numUsed = Ffb_GetNumUsedEffect(devContext, id);
-            pid->PIDBlockLoad.RAMPoolAvailable = (USHORT)(sizeof(FFB_PID_EFFECT_STATE_REPORT)*(VJOY_FFB_MAX_EFFECTS_BLOCK_INDEX-numUsed));
-
+            if (packetLen >= 2) {
+                eid = packet[1];
+                Ffb_BlockIndexFree(devContext, id, eid);
+                // Update PID block
+                numUsed = Ffb_GetNumUsedEffect(devContext, id);
+                pid->PIDBlockLoad.RAMPoolAvailable = (USHORT)(sizeof(FFB_PID_EFFECT_STATE_REPORT)*(VJOY_FFB_MAX_EFFECTS_BLOCK_INDEX-numUsed));
+            }
         } break;
 
         // Next are Feature report
@@ -2881,9 +3099,10 @@ BOOLEAN Ffb_ProcessPacket(
             // Catch New effect report
 
             // Find new effect block index. 0 will be returned in case of an error
-            BYTE eid = Ffb_GetNextFreeEffect(devContext, id);
+            eid = Ffb_GetNextFreeEffect(devContext, id);
             // Save effect id in the current FFB frame to notify the feeder
-            packet[2] = eid;
+            if (packetLen >= 3)
+                packet[2] = eid;
             // If not 0, then we succeed to find a free slot
             if (eid!=0) {
                 // Save new effect block index for PID Block Load
@@ -2900,43 +3119,19 @@ BOOLEAN Ffb_ProcessPacket(
             }
 
             // Update RAM pool in PID?
-            int numUsed = Ffb_GetNumUsedEffect(devContext, id);
+            numUsed = Ffb_GetNumUsedEffect(devContext, id);
             pid->PIDBlockLoad.RAMPoolAvailable = (USHORT)(sizeof(FFB_PID_EFFECT_STATE_REPORT)*(VJOY_FFB_MAX_EFFECTS_BLOCK_INDEX-numUsed));
-
-            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "Ffb_ProcessPacket: CREATE NEW EFFECT eid=%d\n", eid);
         } break;
 
-        case (HID_ID_BLKLDREP+0x10):
-        {
-            // Handled in vJoyGetFeature()
-            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "Ffb_ProcessPacket: BLOCK LOAD\n");
-        } break;
-
-        case (HID_ID_POOLREP+0x10):
-        {
-            // Handled in vJoyGetFeature()
-            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "Ffb_ProcessPacket: POOL\n");
-        } break;
-
-        case (HID_ID_STATEREP+0x10):
-        {
-            // Handled in vJoyGetFeature()
-            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "Ffb_ProcessPacket: STATE REPORT\n");
-        } break;
-
+        // (HID_ID_BLKLDREP+0x10), (HID_ID_POOLREP+0x10) and (HID_ID_STATEREP+0x10)
+        // are handled in vJoyGetFeature()
+        default:
+            break;
     }
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "Ffb_ProcessPacket: after buf=");
-    packet = (PUCHAR)&buffer[2*sizeof(ULONG)];
-    for (ULONG i = 0; i<(len-8); i++) {
-        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "%x ",
-                    packet[i]
-        );
-    }
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_FFB, "\n");
+    WdfSpinLockRelease(devContext->positionLock);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_FFB, "Ffb_ProcessPacket: exiting");
 
     return TRUE;
 }
-
